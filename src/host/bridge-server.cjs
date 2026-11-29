@@ -1215,13 +1215,33 @@ function createBridgeServer(options = {}) {
     },
   };
 }
-async function runStandalone() {
-  const bridge = createBridgeServer({
+function standaloneBridge(options) {
+  return createBridgeServer({
     databasePath: path.join(bridgeStateDirectory(), 'operations.sqlite'),
     catalogPath: path.join(bridgeStateDirectory(), 'catalog.json'),
     onError: (error) =>
       process.stderr.write(`Ledger error: ${formatBridgeError(error)}\n`),
+    ...options,
   });
+}
+async function probeInstalledRuntime() {
+  // Exercise the real ledger and HTTP API without publishing a connection
+  // receipt or letting the candidate take the native editor's port.
+  const bridge = standaloneBridge({ port: 0 });
+  try {
+    const address = await bridge.start();
+    const { bridgeRequest } = require('./bridge-client.cjs');
+    const status = await bridgeRequest(
+      { ...address, token: bridge.token, protocolVersion: PROTOCOL_VERSION },
+      '/v1/status?summary=1',
+    );
+    console.log(status.version);
+  } finally {
+    await bridge.stop();
+  }
+}
+async function runStandalone() {
+  const bridge = standaloneBridge();
   const address = await bridge.start();
   let stopping = false;
   const stop = async () => {
@@ -1250,7 +1270,10 @@ async function runStandalone() {
   process.once('SIGTERM', () => stop().then(() => process.exit(0)));
 }
 if (require.main === module)
-  runStandalone().catch((error) => {
+  (process.argv[2] === '--probe'
+    ? probeInstalledRuntime()
+    : runStandalone()
+  ).catch((error) => {
     process.stderr.write(formatBridgeError(error) + '\n');
     process.exitCode = 1;
   });

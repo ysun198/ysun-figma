@@ -3,7 +3,7 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const execFile = promisify(require('node:child_process').execFile);
 const { writePrivateJson } = require('./state.cjs');
-const { currentPath } = require('./installation.cjs');
+const { selectorPath } = require('./installation.cjs');
 function codexExecutable() {
   for (const app of ['Codex', 'ChatGPT']) {
     const executable = `/Applications/${app}.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`;
@@ -26,7 +26,7 @@ function marketplaceDefinition(sourcePath) {
   };
 }
 function marketplaceRoot() {
-  const root = path.dirname(currentPath());
+  const root = path.dirname(selectorPath());
   writePrivateJson(
     path.join(root, '.agents/plugins/marketplace.json'),
     marketplaceDefinition('./current'),

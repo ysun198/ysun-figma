@@ -5,15 +5,17 @@ const { currentPath, prepareManagedCompanion } = require('./installation.cjs');
 
 async function launch() {
   const source = path.resolve(__dirname, '../..');
-  await prepareManagedCompanion(source);
+  await prepareManagedCompanion(source, { healthCheck: true });
+  const active = currentPath();
   const child = spawn(
     '/bin/sh',
     [
-      path.join(currentPath(), 'scripts/run-node.sh'),
-      path.join(currentPath(), 'src/host/mcp.cjs'),
+      path.join(active, 'scripts/run-node.sh'),
+      path.join(active, 'src/host/mcp.cjs'),
     ],
     {
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, FIGMA_PLUGIN_MANAGED_TRANSPORT: '1' },
     },
   );
   process.stdin.pipe(child.stdin);
@@ -34,7 +36,7 @@ async function launch() {
     process.exitCode = code ?? (signal ? 1 : 0);
   });
   // Never hold MCP discovery behind a network check or launchd registration.
-  void require(path.join(currentPath(), 'src/host/update-service.cjs'))
+  void require(path.join(active, 'src/host/update-service.cjs'))
     .ensureUpdateService()
     .catch((error) => console.error('Automatic updates: ' + error.message));
 }

@@ -26,7 +26,9 @@ async function running() {
   }
   if (
     state.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
-    state.runtimeVersion !== BRIDGE_RUNTIME_VERSION
+    state.runtimeVersion !== BRIDGE_RUNTIME_VERSION ||
+    (process.env.FIGMA_PLUGIN_MANAGED_TRANSPORT === '1' &&
+      state.version !== require('../../package.json').version)
   )
     throw new Error(
       'Another plugin version is running. Inspect its pending jobs, then stop it before upgrading.',
@@ -35,17 +37,25 @@ async function running() {
 }
 let starting;
 async function startCompanion() {
-  const lock = path.join(bridgeStateDirectory(), 'companion/.install-lock');
-  if (
-    process.env.FIGMA_PLUGIN_ACTIVATION_PROBE !== '1' &&
-    fs.lstatSync(lock, { throwIfNoEntry: false })
-  ) {
-    const { acquireInstallationLock } = require('./installation.cjs');
-    const current = await acquireInstallationLock(bridgeStateDirectory());
-    current.close();
-  }
   const existing = await running();
   if (existing) return existing;
+  const {
+    acquireInstallationLock,
+    currentPath,
+  } = require('./installation.cjs');
+  const lock = await acquireInstallationLock(bridgeStateDirectory());
+  try {
+    if (
+      process.env.FIGMA_PLUGIN_MANAGED_TRANSPORT === '1' &&
+      fs.realpathSync(currentPath()) !== path.resolve(__dirname, '../..')
+    )
+      throw new Error('ysun figma was updated. Retry the operation.');
+    return (await running()) || (await launchCompanion());
+  } finally {
+    lock.close();
+  }
+}
+async function launchCompanion() {
   privateDirectory(bridgeStateDirectory());
   const log = fs.openSync(
     path.join(bridgeStateDirectory(), 'companion.log'),

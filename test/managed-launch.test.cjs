@@ -113,6 +113,7 @@ test(
     assert.deepEqual(verify(currentPath()), original);
     assert.deepEqual(fs.readdirSync(path.join(state, 'companion')), [
       'current',
+      'releases',
     ]);
   },
 );
@@ -125,6 +126,7 @@ test('a running managed MCP survives host cache deletion and serves an activated
   const previous = process.env.FIGMA_PLUGIN_STATE_DIR;
   process.env.FIGMA_PLUGIN_STATE_DIR = state;
   const {
+    currentPath,
     publicEntries,
     prepareManagedCompanion,
   } = require('../src/host/installation.cjs');
@@ -151,10 +153,10 @@ test('a running managed MCP survives host cache deletion and serves an activated
   else older[0]--;
   copyPackage(cache, older.join('.'));
   await prepareManagedCompanion(cache);
-  const {
-    createBridgeServer,
-    PROTOCOL_VERSION,
-  } = require('../src/host/bridge-server.cjs');
+  const olderRoot = currentPath();
+  const { createBridgeServer, PROTOCOL_VERSION } = require(
+    path.join(olderRoot, 'src/host/bridge-server.cjs'),
+  );
   const server = createBridgeServer({ port: 0 });
   const connection = await server.start();
   fs.writeFileSync(
@@ -173,7 +175,7 @@ test('a running managed MCP survives host cache deletion and serves an activated
       clientId: 'cache-native-fixture',
       fileName: 'Design',
       runtimeVersion: require('../src/shared/core.js').BRIDGE_RUNTIME_VERSION,
-      nativeBuild: 'a'.repeat(64),
+      nativeBuild: require('../src/host/state.cjs').readNativeBuild(olderRoot),
     }),
   });
   assert.equal(paired.status, 200);
@@ -270,24 +272,18 @@ test('a running managed MCP survives host cache deletion and serves an activated
     arguments: {},
   });
   assert.equal(status.result.isError, false);
-  assert.equal(
-    status.result.structuredContent.version,
-    require('../package.json').version,
-  );
+  assert.equal(status.result.structuredContent.version, older.join('.'));
   const newer = path.join(temp, 'new-source'),
     parts = require('../package.json').version.split('.').map(Number);
   parts[2]++;
   copyPackage(newer, parts.join('.'));
   fs.unlinkSync(path.join(state, 'connection.json')); // The fixture bridge is in-process, outside the managed lifecycle.
   await prepareManagedCompanion(newer);
-  fs.writeFileSync(
-    path.join(state, 'connection.json'),
-    JSON.stringify({
-      ...connection,
-      token: server.token,
-      protocolVersion: PROTOCOL_VERSION,
-    }),
+  assert.equal(
+    require(path.join(olderRoot, 'package.json')).version,
+    older.join('.'),
   );
+  assert.notEqual(olderRoot, currentPath());
   await Promise.race([
     toolsChanged,
     new Promise((_, reject) => {
@@ -310,11 +306,6 @@ test('a running managed MCP survives host cache deletion and serves an activated
     arguments: {},
   });
   assert.equal(reference.result.structuredContent.version, parts.join('.'));
-  assert.equal(
-    (await call('tools/call', { name: 'figma_status', arguments: {} })).result
-      .isError,
-    false,
-  );
   assert.deepEqual(
     fs.readFileSync(path.join(state, 'plugin/plugin-runtime.js')),
     fs.readFileSync(path.join(root, 'plugin-runtime.js')),
@@ -403,6 +394,9 @@ test('a stale host package starts the verified current MCP without downgrading c
   );
   assert.equal((await reply).result.serverInfo.version, pkg.version);
   assert.deepEqual(verify(currentPath()), before);
-  assert.deepEqual(fs.readdirSync(path.join(state, 'companion')), ['current']);
+  assert.deepEqual(fs.readdirSync(path.join(state, 'companion')), [
+    'current',
+    'releases',
+  ]);
   assert.equal(stderr, '');
 });

@@ -15,12 +15,14 @@ const {
 } = require('../src/host/updates.cjs');
 const { signRelease } = require('../scripts/release.cjs');
 const {
+  activateRelease,
   prepareManagedCompanion,
   currentPath,
   publicEntries,
   recoverInstallation,
 } = require('../src/host/installation.cjs');
 const { receive } = require('../src/host/update-service.cjs');
+const { interruptedPublication } = require('./helpers/activation.cjs');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'figma-update-'));
   const oldState = process.env.FIGMA_PLUGIN_STATE_DIR;
@@ -60,9 +62,8 @@ function fixture(t) {
     fs.writeFileSync(path.join(folder, 'skills/router/SKILL.md'), version);
     return folder;
   }
-  function release(version) {
-    const folder = source(version),
-      bundle = path.join(root, 'bundle-' + version),
+  function release(version, folder = source(version)) {
+    const bundle = path.join(root, 'bundle-' + version),
       plugin = path.join(bundle, 'plugin');
     fs.cpSync(folder, plugin, { recursive: true });
     fs.mkdirSync(path.join(bundle, '.agents/plugins'), { recursive: true });
@@ -116,14 +117,39 @@ test('live update status separates the running installation from the last checke
 test('published signed release updates code, native entrypoints and skills without touching private data', async (t) => {
   const f = fixture(t);
   await prepareManagedCompanion(f.source('1.0.0'));
+  const previous = currentPath();
   const state = process.env.FIGMA_PLUGIN_STATE_DIR;
-  for (const name of [
-    'authorizations.json',
-    'operations.sqlite',
-    'catalog.json',
-  ])
-    fs.writeFileSync(path.join(state, name), 'retain-' + name);
-  const published = f.release('1.1.0');
+  const { seedLedger, readLedger } = require('./helpers/ledger.cjs');
+  const ledger = path.join(state, 'operations.sqlite');
+  seedLedger(ledger, [
+    {
+      id: 'prior-receipt',
+      status: 'outcome_unknown',
+      createdAt: Date.now(),
+      finishedAt: Date.now(),
+      result: { evidence: 'retained' },
+    },
+  ]);
+  const grants = JSON.stringify({
+    protocolVersion: require('../src/shared/core.js').BRIDGE_PROTOCOL_VERSION,
+    grants: [],
+  });
+  fs.writeFileSync(path.join(state, 'authorizations.json'), grants);
+  const source = path.join(f.root, 'candidate'),
+    version = '1.1.0';
+  fs.cpSync(require('../scripts/build.cjs').output, source, {
+    recursive: true,
+  });
+  const releasePackage = JSON.parse(
+    fs.readFileSync(path.join(source, 'package.json')),
+  );
+  fs.writeFileSync(
+    path.join(source, 'package.json'),
+    JSON.stringify({ ...releasePackage, version }),
+  );
+  fs.mkdirSync(path.join(source, 'skills/router'));
+  fs.writeFileSync(path.join(source, 'skills/router/SKILL.md'), version);
+  const published = f.release(version, source);
   let downloads = 0,
     refreshes = 0;
   const updater = createUpdater({
@@ -137,7 +163,6 @@ test('published signed release updates code, native entrypoints and skills witho
       downloads++;
       return new Response(published.bytes);
     },
-    activate: (source) => prepareManagedCompanion(source),
     refreshHost: async () => {
       refreshes++;
     },
@@ -157,17 +182,22 @@ test('published signed release updates code, native entrypoints and skills witho
   );
   assert.equal(
     fs.readFileSync(path.join(state, 'plugin/plugin-runtime.js'), 'utf8'),
-    '1.1.0',
+    fs.readFileSync(path.join(source, 'plugin-runtime.js'), 'utf8'),
   );
-  for (const name of [
-    'authorizations.json',
-    'operations.sqlite',
-    'catalog.json',
-  ])
-    assert.equal(
-      fs.readFileSync(path.join(state, name), 'utf8'),
-      'retain-' + name,
-    );
+  assert.notEqual(currentPath(), previous);
+  assert.equal(
+    fs.readFileSync(path.join(previous, 'plugin-runtime.js'), 'utf8'),
+    '1.0.0',
+  );
+  assert.equal(
+    fs.readFileSync(path.join(state, 'authorizations.json'), 'utf8'),
+    grants,
+  );
+  assert.deepEqual(readLedger(ledger).jobs[0].result, { evidence: 'retained' });
+  assert(
+    !fs.existsSync(path.join(state, 'connection.json')),
+    'A candidate probe must not publish a live connection',
+  );
   assert.equal(updateStatus().stage, 'current');
   assert(
     !fs
@@ -720,17 +750,11 @@ test('ZIP inspection rejects traversal and symlinks before extraction', (t) => {
 test('an interrupted activation restores the last working package without modifying the external runtime', async (t) => {
   const f = fixture(t);
   await prepareManagedCompanion(f.source('1.0.0'));
-  const state = process.env.FIGMA_PLUGIN_STATE_DIR,
-    staging = path.join(state, 'companion/.install-crash');
-  fs.mkdirSync(staging);
-  fs.renameSync(currentPath(), path.join(staging, 'replaced'));
+  const state = process.env.FIGMA_PLUGIN_STATE_DIR;
+  const staging = interruptedPublication(state, '1.1.0');
   const runtime = path.join(state, 'node/bin/node');
   fs.mkdirSync(path.dirname(runtime), { recursive: true });
   fs.writeFileSync(runtime, 'external dependency');
-  fs.writeFileSync(
-    path.join(state, 'companion/.activation.json'),
-    JSON.stringify({ staging }),
-  );
   await recoverInstallation(state);
   assert.equal(
     JSON.parse(fs.readFileSync(path.join(currentPath(), 'package.json')))
@@ -741,27 +765,22 @@ test('an interrupted activation restores the last working package without modify
   assert(!fs.existsSync(staging));
   assert(!fs.existsSync(path.join(state, 'companion/.activation.json')));
 });
-test('a failed activated-package health probe restores working code and native entrypoints', async (t) => {
+test('the candidate installer reports an unhealthy release and restores working code and native entrypoints', async (t) => {
   const f = fixture(t);
   await prepareManagedCompanion(f.source('1.0.0'));
-  const source = f.source('1.1.0');
+  const source = path.join(f.root, 'candidate');
+  fs.cpSync(require('../scripts/build.cjs').output, source, {
+    recursive: true,
+  });
   const pkg = JSON.parse(fs.readFileSync(path.join(source, 'package.json')));
-  pkg.distributionFiles.push(
-    'src/host/companion.cjs',
-    'src/host/bridge-client.cjs',
-  );
+  pkg.version = '1.1.0';
   fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify(pkg));
-  fs.mkdirSync(path.join(source, 'src/host'), { recursive: true });
   fs.writeFileSync(
-    path.join(source, 'src/host/companion.cjs'),
-    "exports.ensureCompanion=async()=>{throw new Error('invalid new runtime');};",
-  );
-  fs.writeFileSync(
-    path.join(source, 'src/host/bridge-client.cjs'),
-    'exports.bridgeRequest=async()=>({});',
+    path.join(source, 'src/host/bridge-server.cjs'),
+    "throw new Error('invalid new runtime');",
   );
   await assert.rejects(
-    prepareManagedCompanion(source, { healthCheck: true }),
+    activateRelease(source),
     (error) =>
       error.code === 'UPDATE_UNHEALTHY' &&
       /invalid new runtime/.test(error.message),
@@ -780,6 +799,6 @@ test('a failed activated-package health probe restores working code and native e
   );
   assert.deepEqual(
     fs.readdirSync(path.join(process.env.FIGMA_PLUGIN_STATE_DIR, 'companion')),
-    ['current'],
+    ['current', 'releases'],
   );
 });

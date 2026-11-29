@@ -4,11 +4,9 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {
-  prepareManagedCompanion,
-  currentPath,
-} = require('../src/host/installation.cjs');
+const { prepareManagedCompanion } = require('../src/host/installation.cjs');
 const { serviceDefinition } = require('../src/host/update-service.cjs');
+const { interruptedPublication } = require('./helpers/activation.cjs');
 const launcher = path.resolve(__dirname, '../scripts/run-node.sh');
 
 function fixture(t) {
@@ -119,13 +117,7 @@ test('actual launchd command recovers interrupted activation even after the orig
       encoding: 'utf8',
     }),
   );
-  const staging = path.join(state, 'companion/.install-interrupted');
-  fs.mkdirSync(staging);
-  fs.renameSync(currentPath(), path.join(staging, 'replaced'));
-  fs.writeFileSync(
-    path.join(state, 'companion/.activation.json'),
-    JSON.stringify({ staging }),
-  );
+  const staging = interruptedPublication(state, '1.1.0');
   fs.unlinkSync(originalNode);
   fs.mkdirSync(path.join(state, 'node/bin'), { recursive: true });
   fs.symlinkSync(process.execPath, path.join(state, 'node/bin/node'));

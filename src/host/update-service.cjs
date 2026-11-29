@@ -14,6 +14,8 @@ const {
 const {
   currentPath,
   acquireInstallationLock,
+  resolveCurrent,
+  restoreEntrypoints,
   restoreInstallation,
 } = require('./installation.cjs');
 const { acquireProcessLock } = require('./process-lock.cjs');
@@ -31,12 +33,25 @@ const xml = (value) =>
       })[c],
   );
 function serviceDefinition(state) {
+  const root = currentPath();
   const launcher = fs.readFileSync(
-    path.join(currentPath(), 'scripts/run-node.sh'),
+    path.join(root, 'scripts/run-node.sh'),
     'utf8',
   );
-  const engine = require(path.join(currentPath(), 'package.json')).engines.node;
-  const bootstrap = `(async()=>{const acquireProcessLock=(${acquireProcessLock.toString()});const lock=await(${acquireInstallationLock.toString()})(${JSON.stringify(state)});try{(${restoreInstallation.toString()})(${JSON.stringify(state)});}finally{lock.close();}await require(${JSON.stringify(path.join(currentPath(), 'src/host/update-service.cjs'))}).receive();})().catch(e=>{console.error(e.message);process.exitCode=1;});`;
+  const engine = JSON.parse(fs.readFileSync(path.join(root, 'package.json')))
+    .engines.node;
+  const bootstrap = `(async()=>{
+    const state = ${JSON.stringify(state)};
+    const acquireProcessLock = (${acquireProcessLock.toString()});
+    const restoreEntrypoints = (${restoreEntrypoints.toString()});
+    const lock = await (${acquireInstallationLock.toString()})(state);
+    let root;
+    try {
+      (${restoreInstallation.toString()})(state);
+      root = (${resolveCurrent.toString()})(state);
+    } finally { lock.close(); }
+    await require(require('node:path').join(root, 'src/host/update-service.cjs')).receive();
+  })().catch(e=>{console.error(e.message);process.exitCode=1;});`;
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>
 <key>Label</key><string>${label}</string>
 <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>${xml(launcher)}</string><string>ysun-figma-node</string><string>-e</string><string>${xml(bootstrap)}</string></array>
@@ -95,7 +110,9 @@ async function ensureUpdateService() {
   await execFile('launchctl', ['kill', 'SIGUSR1', target + '/' + label]);
 }
 async function receive({
-  updater = require('./updates.cjs').createUpdater(),
+  updater = require('./updates.cjs').createUpdater({
+    packageRoot: path.resolve(__dirname, '../..'),
+  }),
   isEnabled = require('./codex-refresh.cjs').hostEnabled,
   signals = process,
 } = {}) {

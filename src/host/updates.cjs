@@ -14,7 +14,7 @@ const {
 const {
   currentPath,
   publicEntries,
-  prepareManagedCompanion,
+  activateRelease,
 } = require('./installation.cjs');
 const MAX_ARCHIVE = 160 * 1024 * 1024;
 const MINUTE = 60000,
@@ -182,7 +182,7 @@ async function extractRelease(bytes, release, destination) {
 function createUpdater({
   packageRoot = currentPath(),
   fetchImpl = fetch,
-  activate = prepareManagedCompanion,
+  activate = activateRelease,
   refreshHost = require('./codex-refresh.cjs').refreshCodex,
   clock = Date.now,
   random = Math.random,

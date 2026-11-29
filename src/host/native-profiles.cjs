@@ -5,7 +5,7 @@ const {
   bridgeStateDirectory,
   privateDirectory,
   writePrivateFile,
-} = require('./state.cjs');
+} = require('./private-state.cjs');
 const profiles = Object.freeze({
   default: { pluginId: '1675211139174009382', directory: 'plugin' },
   dev: { pluginId: '1700203379527851322', directory: 'dev' },

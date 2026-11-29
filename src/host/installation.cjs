@@ -1,6 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const execFile = require('node:util').promisify(
+  require('node:child_process').execFile,
+);
 const {
   bridgeStateDirectory,
   privateDirectory,
@@ -12,7 +15,27 @@ const { readConnection, bridgeRequest } = require('./bridge-client.cjs');
 const { acquireProcessLock } = require('./process-lock.cjs');
 const product = require('../../package.json').name;
 const directory = () => path.join(bridgeStateDirectory(), 'companion');
-const currentPath = () => path.join(directory(), 'current');
+const selectorPath = () => path.join(directory(), 'current');
+
+// Self-contained so the launch agent can resolve the selector after recovery.
+function resolveCurrent(state) {
+  const fs = require('node:fs'),
+    path = require('node:path');
+  const directory = path.join(state, 'companion');
+  const selector = path.join(directory, 'current');
+  const stat = fs.lstatSync(selector, { throwIfNoEntry: false });
+  if (!stat || stat.isDirectory()) return selector;
+  if (!stat.isSymbolicLink())
+    throw new Error('Invalid installed release selector');
+  const reference = fs.readlinkSync(selector);
+  if (!/^releases\/\d+\.\d+\.\d+$/.test(reference))
+    throw new Error('Invalid installed release selector');
+  const root = path.join(directory, reference);
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory())
+    throw new Error('The selected release is missing');
+  return root;
+}
+const currentPath = () => resolveCurrent(bridgeStateDirectory());
 const hash = (file) =>
   crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 function acquireInstallationLock(state) {
@@ -36,62 +59,58 @@ function restoreInstallation(state) {
     if (error.code === 'ENOENT') return;
     throw error;
   }
-  const { staging, hadCurrent } = JSON.parse(record);
+  const { staging, version } = JSON.parse(record);
   if (
     path.dirname(staging) !== directory ||
-    !/^\.install-[\w]+$/.test(path.basename(staging))
+    !/^\.install-[\w]+$/.test(path.basename(staging)) ||
+    typeof version !== 'string' ||
+    !/^\d+\.\d+\.\d+$/.test(version)
   )
     throw new Error('Invalid installation recovery journal');
   const backup = path.join(staging, 'replaced'),
     current = path.join(directory, 'current');
-  if (fs.existsSync(backup)) {
-    fs.rmSync(current, { recursive: true, force: true });
-    fs.renameSync(backup, current);
-  } else if (hadCurrent === false) {
-    fs.rmSync(current, { recursive: true, force: true });
-  }
-  const snapshot = path.join(staging, 'native');
-  if (fs.existsSync(snapshot)) {
-    // A snapshot contains only the entrypoints this activation can replace.
-    // Restore by copy so another interruption can restart the same recovery.
-    const entries = JSON.parse(
-      fs.readFileSync(path.join(snapshot, 'entries.json')),
-    );
-    for (const entry of entries) {
-      if (
-        !/^(?:plugin\/(?:manifest\.json|plugin-runtime\.js|ui\.html)|(?:dev|widget)\/(?:manifest\.json|code\.js|ui\.html))$/.test(
-          entry,
-        )
-      )
-        throw new Error('Invalid native recovery entry');
-      const saved = path.join(snapshot, entry),
-        file = path.join(state, entry);
-      if (!fs.existsSync(saved)) fs.rmSync(file, { force: true });
-      else {
-        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        const temporary =
-          file + '.' + require('node:crypto').randomUUID() + '.tmp';
-        try {
-          fs.copyFileSync(saved, temporary, fs.constants.COPYFILE_EXCL);
-          fs.renameSync(temporary, file);
-        } finally {
-          fs.rmSync(temporary, { force: true });
-        }
-      }
-    }
-  } else if (fs.existsSync(current)) {
-    // Activation journals from versions before native entrypoint snapshots.
-    for (const name of ['manifest.json', 'plugin-runtime.js', 'ui.html'])
-      fs.copyFileSync(
-        path.join(current, name),
-        path.join(state, 'plugin', name),
-      );
-    const profiles = path.join(current, 'src/host/native-profiles.cjs');
-    if (fs.existsSync(profiles))
-      require(profiles).installExtraProfiles(current);
+  const committed =
+    fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink() &&
+    fs.readlinkSync(current) === 'releases/' + version;
+  if (!committed) {
+    if (fs.existsSync(backup)) fs.renameSync(backup, current);
+    restoreEntrypoints(state, staging);
   }
   fs.unlinkSync(journal);
   fs.rmSync(staging, { recursive: true, force: true });
+}
+
+// launchd embeds this function with the transaction recovery entry point.
+function restoreEntrypoints(state, staging) {
+  const fs = require('node:fs'),
+    path = require('node:path');
+  const snapshot = path.join(staging, 'native');
+  // Keep the snapshot intact so recovery itself can be interrupted and retried.
+  const entries = JSON.parse(
+    fs.readFileSync(path.join(snapshot, 'entries.json')),
+  );
+  for (const entry of entries) {
+    if (
+      !/^(?:plugin\/(?:manifest\.json|plugin-runtime\.js|ui\.html)|(?:dev|widget)\/(?:manifest\.json|code\.js|ui\.html))$/.test(
+        entry,
+      )
+    )
+      throw new Error('Invalid native recovery entry');
+    const saved = path.join(snapshot, entry),
+      file = path.join(state, entry);
+    if (!fs.existsSync(saved)) fs.rmSync(file, { force: true });
+    else {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const temporary =
+        file + '.' + require('node:crypto').randomUUID() + '.tmp';
+      try {
+        fs.copyFileSync(saved, temporary, fs.constants.COPYFILE_EXCL);
+        fs.renameSync(temporary, file);
+      } finally {
+        fs.rmSync(temporary, { force: true });
+      }
+    }
+  }
 }
 
 async function recoverInstallation(state) {
@@ -228,7 +247,8 @@ function reusableReceipt(current, requested) {
     throw new Error('This version has different contents. Use a new version');
   return active;
 }
-function reusableInstallation(current, requested) {
+function reusableInstallation(requested) {
+  const selector = selectorPath();
   const lock = path.join(directory(), '.install-lock'),
     journal = path.join(directory(), '.activation.json');
   function busy() {
@@ -242,7 +262,8 @@ function reusableInstallation(current, requested) {
   }
   function generation() {
     try {
-      return fs.lstatSync(current).ino;
+      const stat = fs.lstatSync(selector);
+      return stat.isSymbolicLink() ? stat.ino : null;
     } catch (error) {
       if (error.code === 'ENOENT') return null;
       throw error;
@@ -250,8 +271,10 @@ function reusableInstallation(current, requested) {
   }
   if (busy()) return null;
   const before = generation();
+  if (before === null) return null;
   let ready;
   try {
+    const current = currentPath();
     const receipt = reusableReceipt(current, requested);
     if (receipt && pluginInstalled(current))
       ready = { version: receipt.version, changed: false };
@@ -288,117 +311,144 @@ function snapshotEntrypoints(state, next, staging) {
   writePrivateJson(path.join(snapshot, 'entries.json'), entries);
 }
 
+async function activateRelease(source) {
+  // Run the verified candidate's installer from the unpacked release. That
+  // module tree stays in place while the child replaces companion/current.
+  const { stdout } = await execFile(
+    '/bin/sh',
+    [
+      path.join(source, 'scripts/run-node.sh'),
+      path.join(source, 'src/host/installation.cjs'),
+    ],
+    { timeout: 60000, maxBuffer: 64 * 1024 },
+  );
+  const { result, error } = JSON.parse(stdout);
+  if (error)
+    throw Object.assign(new Error(error.message), { code: error.code });
+  return result;
+}
+
+function stageRelease(source, receipt, staging) {
+  const releases = path.join(directory(), 'releases');
+  privateDirectory(releases);
+  const release = path.join(releases, receipt.version);
+  if (fs.lstatSync(release, { throwIfNoEntry: false })) {
+    if (JSON.stringify(verify(release)) !== JSON.stringify(receipt))
+      throw new Error('This version has different contents. Use a new version');
+    return release;
+  }
+  const next = path.join(staging, 'next');
+  for (const file of Object.keys(receipt.files)) {
+    const destination = path.join(next, file);
+    fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
+    fs.copyFileSync(path.join(source, file), destination);
+    fs.chmodSync(destination, 0o600);
+  }
+  writePrivateJson(path.join(next, '.installation.json'), receipt);
+  verify(next);
+  fs.renameSync(next, release);
+  return release;
+}
+
+async function publishRelease(source, receipt, options) {
+  const state = bridgeStateDirectory();
+  const staging = fs.mkdtempSync(path.join(directory(), '.install-'));
+  const journal = path.join(directory(), '.activation.json');
+  try {
+    const release = stageRelease(source, receipt, staging);
+    await stopForMaintenance();
+    if (options.healthCheck) await verifyActivation(release, receipt.version);
+    snapshotEntrypoints(state, release, staging);
+    const nextSelector = path.join(staging, 'current');
+    fs.symlinkSync('releases/' + receipt.version, nextSelector);
+    writePrivateJson(journal, { staging, version: receipt.version });
+    try {
+      installPlugin(release);
+      const selector = selectorPath();
+      if (fs.lstatSync(selector, { throwIfNoEntry: false })?.isDirectory())
+        fs.renameSync(selector, path.join(staging, 'replaced'));
+      // Publishing this selector is the commit point. The candidate already
+      // completed its probe, and neither release's module tree moves.
+      fs.renameSync(nextSelector, selector);
+    } finally {
+      restoreInstallation(state);
+    }
+  } finally {
+    if (!fs.existsSync(journal))
+      fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 async function prepareManagedCompanion(source, options = {}) {
-  const requested = receiptFor(source),
-    current = currentPath();
+  const requested = receiptFor(source);
   privateDirectory(directory());
-  const ready = reusableInstallation(current, requested);
+  const ready = reusableInstallation(requested);
   if (ready) return ready;
   const lock = await acquireInstallationLock(bridgeStateDirectory());
   try {
     restoreInstallation(bridgeStateDirectory());
+    const current = currentPath();
     const active = reusableReceipt(current, requested);
-    if (active) {
+    if (active && current !== selectorPath()) {
       installPlugin(current);
       return {
         version: active.version,
         changed: false,
       };
     }
-    const staging = fs.mkdtempSync(path.join(directory(), '.install-'));
-    const backup = path.join(staging, 'replaced');
-    const journal = path.join(directory(), '.activation.json');
-    try {
-      const next = path.join(staging, 'next');
-      for (const file of Object.keys(requested.files)) {
-        const destination = path.join(next, file);
-        fs.mkdirSync(path.dirname(destination), {
-          recursive: true,
-          mode: 0o700,
-        });
-        fs.copyFileSync(path.join(source, file), destination);
-        fs.chmodSync(destination, 0o600);
-      }
-      writePrivateJson(path.join(next, '.installation.json'), requested);
-      verify(next);
-      await stopForMaintenance();
-      snapshotEntrypoints(bridgeStateDirectory(), next, staging);
-      writePrivateJson(journal, {
-        staging,
-        hadCurrent: fs.existsSync(current),
-      });
-      try {
-        if (fs.existsSync(current)) fs.renameSync(current, backup);
-        fs.renameSync(next, current);
-        installPlugin(current);
-        if (options.healthCheck) await verifyActivation(requested.version);
-        fs.unlinkSync(journal);
-      } catch (error) {
-        await stopForMaintenance();
-        restoreInstallation(bridgeStateDirectory());
-        throw error;
-      }
-      return { version: requested.version, changed: true };
-    } finally {
-      // A failed rollback still owns these bytes and can resume under the lock.
-      if (!fs.existsSync(journal))
-        fs.rmSync(staging, { recursive: true, force: true });
-    }
+    const receipt = active || requested;
+    await publishRelease(active ? current : source, receipt, options);
+    return { version: receipt.version, changed: true };
   } finally {
     lock.close();
   }
 }
-async function verifyActivation(version) {
+async function verifyActivation(release, expectedVersion) {
   try {
-    await checkActivatedRuntime(version);
-  } catch (error) {
-    error.code = 'UPDATE_UNHEALTHY';
-    throw error;
+    const { stdout } = await execFile(
+      '/bin/sh',
+      [
+        path.join(release, 'scripts/run-node.sh'),
+        path.join(release, 'src/host/bridge-server.cjs'),
+        '--probe',
+      ],
+      { timeout: 15000, maxBuffer: 64 * 1024 },
+    );
+    if (stdout.trim() !== expectedVersion)
+      throw new Error('The responding runtime has a different version');
+  } catch (cause) {
+    throw Object.assign(
+      new Error(
+        'Update health check failed: ' +
+          (cause.stderr?.trim() || cause.message),
+        { cause },
+      ),
+      { code: 'UPDATE_UNHEALTHY' },
+    );
   }
 }
-async function checkActivatedRuntime(expectedVersion) {
-  const { spawn } = require('node:child_process');
-  // Probe the activated package through the shared launcher, not modules retained by the
-  // receiver. Only successful startup against the real ledger commits it.
-  const source = `const {ensureCompanion}=require(${JSON.stringify(path.join(currentPath(), 'src/host/companion.cjs'))});
-const {bridgeRequest}=require(${JSON.stringify(path.join(currentPath(), 'src/host/bridge-client.cjs'))});
-ensureCompanion().then(c=>bridgeRequest(c,'/v1/status?summary=1')).then(s=>{if(s.version!==${JSON.stringify(expectedVersion)})throw new Error('Activated version did not start');}).catch(e=>{console.error(e.message);process.exitCode=1;});`;
-  await new Promise((resolve, reject) => {
-    const child = spawn(
-      '/bin/sh',
-      [path.join(currentPath(), 'scripts/run-node.sh'), '-e', source],
-      {
-        stdio: ['ignore', 'ignore', 'pipe'],
-        env: { ...process.env, FIGMA_PLUGIN_ACTIVATION_PROBE: '1' },
-      },
-    );
-    let stderr = '';
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString().slice(0, 4096);
-    });
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error('Update health check timed out'));
-    }, 10000);
-    child.once('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      code === 0
-        ? resolve()
-        : reject(new Error('Update health check failed: ' + stderr.trim()));
-    });
-  });
+
+if (require.main === module) {
+  prepareManagedCompanion(path.resolve(__dirname, '../..'), {
+    healthCheck: true,
+  }).then(
+    (result) => console.log(JSON.stringify({ result })),
+    ({ code, message }) =>
+      console.log(JSON.stringify({ error: { code, message } })),
+  );
 }
+
 module.exports = {
   currentPath,
+  selectorPath,
+  resolveCurrent,
   publicEntries,
   verify,
   stopForMaintenance,
+  activateRelease,
   prepareManagedCompanion,
   recoverInstallation,
   acquireInstallationLock,
   restoreInstallation,
+  restoreEntrypoints,
 };
