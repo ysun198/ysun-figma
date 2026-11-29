@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { isRecord } = require('./mcp-contract.cjs');
 const { frameReader } = require('./framing.cjs');
+const { currentPath, selectorPath } = require('./installation.cjs');
 
 function serve(input = process.stdin, output = process.stdout) {
   let phase = 'new';
@@ -15,25 +16,16 @@ function serve(input = process.stdin, output = process.stdout) {
     if (!output.write(JSON.stringify(message) + '\n')) input.pause();
   }
   output.on('drain', resumeInput);
-  let runtime, updateWatch;
+  const managed = process.env.FIGMA_PLUGIN_MANAGED_TRANSPORT === '1';
+  const ownRoot = path.resolve(__dirname, '../..');
+  let runtime, runtimeRoot, updateWatch;
   function currentRuntime() {
-    runtime ||= require('./mcp.cjs');
-    let observed;
-    try {
-      observed = JSON.parse(
-        fs.readFileSync(path.join(__dirname, '../../package.json'), 'utf8'),
-      ).version;
-    } catch (error) {
-      if (error.code === 'ENOENT') return runtime;
-      throw error;
-    }
-    if (observed === runtime.version) return runtime;
-    // Managed promotion replaces the one current package atomically. Keep the
-    // host's stdio transport alive and discard only this package's module cache.
-    const root = path.resolve(__dirname, '../..') + path.sep;
-    for (const id of Object.keys(require.cache))
-      if (id.startsWith(root)) delete require.cache[id];
-    runtime = require('./mcp.cjs');
+    const root = managed ? currentPath() : ownRoot;
+    if (root === runtimeRoot) return runtime;
+    // Every request keeps the runtime it was dispatched with. Distinct roots
+    // provide distinct Node module identities even across a live promotion.
+    runtime = require(path.join(root, 'src/host/mcp.cjs'));
+    runtimeRoot = root;
     if (phase === 'ready') {
       send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
     }
@@ -45,16 +37,16 @@ function serve(input = process.stdin, output = process.stdout) {
       phase === 'initializing'
     ) {
       phase = 'ready';
-      const packageRoot = path.resolve(__dirname, '../..');
+      if (!managed) return;
+      const selector = selectorPath();
       const report = (error) =>
         process.stderr.write('Update discovery: ' + error.message + '\n');
       try {
-        // Managed updates atomically replace packageRoot; watch its stable parent.
         updateWatch = fs.watch(
-          path.dirname(packageRoot),
+          path.dirname(selector),
           { persistent: false },
           (_event, name) => {
-            if (!name || name.toString() === path.basename(packageRoot))
+            if (!name || name.toString() === path.basename(selector))
               try {
                 currentRuntime();
               } catch (error) {

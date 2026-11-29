@@ -1,7 +1,15 @@
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const crypto = require('node:crypto');
+const {
+  bridgeStateDirectory,
+  privateDirectory,
+  writePrivateFile,
+  writePrivateJson,
+} = require('./private-state.cjs');
+const {
+  extraProfilesInstalled,
+  installExtraProfiles,
+} = require('./native-profiles.cjs');
 const nativeFiles = ['manifest.json', 'plugin-runtime.js', 'ui.html'];
 
 function readNativeBuild(sourceRoot = path.resolve(__dirname, '../..')) {
@@ -24,36 +32,8 @@ function readNativeBuild(sourceRoot = path.resolve(__dirname, '../..')) {
   return build;
 }
 
-function bridgeStateDirectory() {
-  const override = process.env.FIGMA_PLUGIN_STATE_DIR;
-  if (override && !path.isAbsolute(override))
-    throw new Error('FIGMA_PLUGIN_STATE_DIR must be an absolute path');
-  return override || path.join(os.homedir(), '.canvas-bridge');
-}
 const connectionPath = () =>
   path.join(bridgeStateDirectory(), 'connection.json');
-function privateDirectory(directory) {
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  if (fs.lstatSync(directory).isSymbolicLink())
-    throw new Error('Private state directory cannot be a symlink');
-  fs.chmodSync(directory, 0o700);
-}
-function writePrivateJson(file, value) {
-  privateDirectory(path.dirname(file));
-  writePrivateFile(file, JSON.stringify(value) + '\n');
-}
-function writePrivateFile(file, bytes) {
-  const temporary = file + '.' + crypto.randomUUID() + '.tmp';
-  try {
-    fs.writeFileSync(temporary, bytes, {
-      mode: 0o600,
-      flag: 'wx',
-    });
-    fs.renameSync(temporary, file);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
-}
 
 // The stable installation survives host cache eviction. Only Figma entrypoints
 // are copied; credentials and receipts never enter the plugin directory.
@@ -68,7 +48,7 @@ function pluginInstalled(sourceRoot) {
           .readFileSync(target)
           .equals(fs.readFileSync(path.join(sourceRoot, name)))
       );
-    }) && require('./native-profiles.cjs').extraProfilesInstalled(sourceRoot)
+    }) && extraProfilesInstalled(sourceRoot)
   );
 }
 function installPlugin(sourceRoot) {
@@ -80,7 +60,7 @@ function installPlugin(sourceRoot) {
     if (!fs.existsSync(target) || !fs.readFileSync(target).equals(source))
       writePrivateFile(target, source);
   }
-  require('./native-profiles.cjs').installExtraProfiles(sourceRoot);
+  installExtraProfiles(sourceRoot);
   return path.join(directory, 'manifest.json');
 }
 

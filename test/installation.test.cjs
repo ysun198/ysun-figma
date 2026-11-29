@@ -9,6 +9,7 @@ const {
   prepareManagedCompanion,
 } = require('../src/host/installation.cjs');
 const { readLedger, seedLedger } = require('./helpers/ledger.cjs');
+const { interruptedPublication } = require('./helpers/activation.cjs');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'figma-install-')),
     state = path.join(root, 'state'),
@@ -46,10 +47,11 @@ function fixture(t) {
   }
   return { root, state, source };
 }
-test('updates retain one current package, replace obsolete code and preserve private records', async (t) => {
+test('updates publish one active release while preserving sealed releases and private records', async (t) => {
   const f = fixture(t),
     first = f.source('1.0.0');
   assert.equal((await prepareManagedCompanion(first)).changed, true);
+  const firstRoot = currentPath();
   assert.equal((await prepareManagedCompanion(first)).changed, false);
   fs.unlinkSync(path.join(f.state, 'plugin/ui.html'));
   await prepareManagedCompanion(first);
@@ -59,8 +61,11 @@ test('updates retain one current package, replace obsolete code and preserve pri
   );
   await prepareManagedCompanion(f.source('1.1.0'));
   assert.equal(verify(currentPath()).version, '1.1.0');
+  assert.notEqual(currentPath(), firstRoot);
+  assert.equal(verify(firstRoot).version, '1.0.0');
   assert.deepEqual(fs.readdirSync(path.join(f.state, 'companion')), [
     'current',
+    'releases',
   ]);
   assert.equal(
     fs.readFileSync(path.join(f.state, 'plugin/ui.html'), 'utf8'),
@@ -109,33 +114,38 @@ test('a reusable current package cannot bypass an unfinished activation journal'
   const f = fixture(t),
     older = f.source('1.0.0');
   await prepareManagedCompanion(older);
-  const staging = path.join(f.state, 'companion/.install-uncommitted');
-  fs.mkdirSync(staging);
-  fs.cpSync(currentPath(), path.join(staging, 'replaced'), { recursive: true });
-  await prepareManagedCompanion(f.source('1.1.0'));
-  fs.writeFileSync(
-    path.join(f.state, 'companion/.activation.json'),
-    JSON.stringify({ staging }),
-  );
+  const staging = interruptedPublication(f.state, '1.1.0');
   assert.equal((await prepareManagedCompanion(older)).version, '1.0.0');
   assert.equal(verify(currentPath()).version, '1.0.0');
+  assert.equal(
+    fs.readFileSync(path.join(f.state, 'plugin/ui.html'), 'utf8'),
+    '1.0.0',
+  );
+  assert(!fs.existsSync(staging));
   assert.deepEqual(fs.readdirSync(path.join(f.state, 'companion')), [
     'current',
+    'releases',
   ]);
+});
+test('recovery after publishing the selector preserves the committed release and native bytes', async (t) => {
+  const f = fixture(t);
+  await prepareManagedCompanion(f.source('1.0.0'));
+  await prepareManagedCompanion(f.source('1.1.0'));
+  const native = path.join(f.state, 'plugin/ui.html');
+  fs.writeFileSync(native, 'previous native bytes');
+  const staging = interruptedPublication(f.state, '1.1.0', '1.1.0');
+  await require('../src/host/installation.cjs').recoverInstallation(f.state);
+  assert.equal(verify(currentPath()).version, '1.1.0');
+  assert.equal(fs.readFileSync(native, 'utf8'), '1.1.0');
+  assert(!fs.existsSync(staging));
 });
 test('recovery holds the installation lock before reading the journal and serializes a newer installation', async (t) => {
   const f = fixture(t),
     { spawn } = require('node:child_process');
   await prepareManagedCompanion(f.source('1.0.0'));
   const newer = f.source('1.1.0'),
-    staging = path.join(f.state, 'companion/.install-interrupted'),
     release = path.join(f.root, 'release-recovery');
-  fs.mkdirSync(staging);
-  fs.renameSync(currentPath(), path.join(staging, 'replaced'));
-  fs.writeFileSync(
-    path.join(f.state, 'companion/.activation.json'),
-    JSON.stringify({ staging }),
-  );
+  interruptedPublication(f.state, '1.1.0');
   let locked, failed;
   const entered = new Promise((resolve, reject) => {
     locked = resolve;
@@ -227,6 +237,7 @@ test('recovery holds the installation lock before reading the journal and serial
   );
   assert.deepEqual(fs.readdirSync(path.join(f.state, 'companion')), [
     'current',
+    'releases',
   ]);
   assert.equal(
     readLedger(path.join(f.state, 'operations.sqlite')).jobs[0].result.proof,
@@ -263,6 +274,7 @@ test('an unchanged verified installation starts without an exclusive lock, runti
   assert(!fs.existsSync(path.join(f.state, 'node')));
   assert.deepEqual(fs.readdirSync(path.join(f.state, 'companion')), [
     'current',
+    'releases',
   ]);
 });
 test('concurrent Codex launches converge on the newest package and reclaim a dead installation owner', async (t) => {
@@ -299,6 +311,7 @@ test('concurrent Codex launches converge on the newest package and reclaim a dea
   assert.equal(verify(currentPath()).version, '1.2.0');
   assert.deepEqual(fs.readdirSync(path.join(f.state, 'companion')), [
     'current',
+    'releases',
   ]);
   const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
   await new Promise((resolve) => dead.once('exit', resolve));
@@ -309,6 +322,7 @@ test('concurrent Codex launches converge on the newest package and reclaim a dea
   assert.equal((await prepareManagedCompanion(sources[0])).changed, false);
   assert.deepEqual(fs.readdirSync(path.join(f.state, 'companion')), [
     'current',
+    'releases',
   ]);
 });
 

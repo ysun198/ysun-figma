@@ -3,8 +3,7 @@
 # can select a host-provided runtime or install official Node without admin rights.
 set -eu
 if [ -n "${FIGMA_PLUGIN_NODE_ENGINE:-}" ]; then
-  # launchd embeds this selector so activation recovery also works while the
-  # current package is between its two directory renames.
+  # launchd selects a Node runtime before reading the active release.
   TASK_MINIMUM="$FIGMA_PLUGIN_NODE_ENGINE"
   unset FIGMA_PLUGIN_NODE_ENGINE
 else
