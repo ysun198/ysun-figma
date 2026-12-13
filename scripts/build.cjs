@@ -24,39 +24,34 @@ function bundleQueries(directory) {
   );
 }
 
-function generatedFiles(directory = root) {
+function compilePlugin(directory = root) {
   const pkg = JSON.parse(fs.readFileSync(path.join(directory, 'package.json')));
+  const readSource = (name) =>
+    fs.readFileSync(path.join(directory, 'src', name), 'utf8');
+  const nativeEntry = readSource('figma/native-runtime.js');
   const nativeSource = [
-    'shared/core.js',
-    'figma/design-queries.js',
-    'figma/script-runtime.js',
-    'figma/edit.js',
-    'figma/compose.js',
-    'figma/widget-runtime.js',
-    'figma/dev-runtime.js',
-    'figma/native-runtime.js',
-  ]
-    .map((name) =>
-      name === 'figma/design-queries.js'
-        ? bundleQueries(directory)
-        : fs.readFileSync(path.join(directory, 'src', name), 'utf8'),
-    )
-    .join('\n');
-  const template = fs.readFileSync(
-    path.join(directory, 'src/figma/ui.template.html'),
-    'utf8',
-  );
+    readSource('shared/core.js'),
+    bundleQueries(directory),
+    readSource('figma/script-runtime.js'),
+    readSource('figma/edit.js'),
+    readSource('figma/compose.js'),
+    readSource('figma/widget-runtime.js'),
+    readSource('figma/dev-runtime.js'),
+    nativeEntry,
+  ].join('\n');
+  const template = readSource('figma/ui.template.html');
   if (template.split('<!-- BRIDGE_SCRIPT -->').length !== 2)
     throw new Error('UI must contain one build insertion point');
   const manifest = JSON.parse(
     fs.readFileSync(path.join(directory, 'manifest.json')),
   );
+  const uiScript = readSource('figma/ui.js');
   const ui = template.replace(
     '<!-- BRIDGE_SCRIPT -->',
     () =>
       '<script>\n' +
       `const relayOrigin = 'http://localhost:${relayPort(manifest)}';\n` +
-      fs.readFileSync(path.join(directory, 'src/figma/ui.js'), 'utf8') +
+      uiScript +
       '\n</script>',
   );
   const devManifest = {
@@ -108,7 +103,7 @@ function generatedFiles(directory = root) {
     '-' + createHash('sha256').update(icon).digest('hex') + '.svg',
   );
   presentation.composerIcon = presentation.logo = iconPath;
-  return {
+  const files = {
     'plugin.json':
       JSON.stringify({ ...metadata, version: pkg.version }, null, 2) + '\n',
     [iconPath.slice(2)]: icon,
@@ -123,6 +118,10 @@ function generatedFiles(directory = root) {
       'const YSUN_WIDGET_RENDER = null; // YSUN_WIDGET_DEFINITION\n' + code,
     'profiles/widget/ui.html': ui,
   };
+  return { files, uiScript, nativeEntry };
+}
+function generatedFiles(directory) {
+  return compilePlugin(directory).files;
 }
 function build(check = false) {
   const generated = generatedFiles(),
@@ -165,4 +164,4 @@ function build(check = false) {
   return output;
 }
 if (require.main === module) build(process.argv.includes('--check'));
-module.exports = { build, generatedFiles, output };
+module.exports = { build, compilePlugin, generatedFiles, output };

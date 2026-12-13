@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const { runUI, nativePlugin } = require('./runtime.cjs');
 const crypto = require('node:crypto');
 const { fixture } = require('./figma.cjs');
 const {
@@ -96,13 +97,7 @@ async function attach({ fileKey, editors, bridge, connection, directory }) {
     Uint8Array,
     console,
   });
-  vm.runInContext(
-    fs.readFileSync(
-      path.join(__dirname, '../../build/plugin/plugin-runtime.js'),
-      'utf8',
-    ),
-    native,
-  );
+  nativePlugin.runInContext(native);
   ui = vm.createContext({
     parent,
     crypto: crypto.webcrypto,
@@ -123,15 +118,7 @@ async function attach({ fileKey, editors, bridge, connection, directory }) {
       },
     },
   });
-  vm.runInContext(
-    require('./ui.cjs').script.replace(
-      "'" +
-        require('../../manifest.json').networkAccess.allowedDomains[0] +
-        "'",
-      JSON.stringify(connection.url),
-    ),
-    ui,
-  );
+  runUI(ui, connection.url);
   await new Promise((resolve) => setImmediate(resolve));
   elements.get('pair-code').value = bridge.createPairing().code;
   await ui.pair();

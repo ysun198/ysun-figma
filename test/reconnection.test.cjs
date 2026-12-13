@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const { runUI } = require('./helpers/runtime.cjs');
 const test = require('node:test');
 
 function ui(handler, globals = {}) {
@@ -49,7 +50,7 @@ function ui(handler, globals = {}) {
     },
     ...globals,
   });
-  vm.runInContext(require('./helpers/ui.cjs').script, context);
+  runUI(context);
   vm.runInContext(
     'direct.token="fixture-token";direct.context={fileName:"fixture"};',
     context,
