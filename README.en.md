@@ -8,43 +8,35 @@
   <a href="README.md">简体中文</a> | <strong>English</strong>
 </p>
 
-Mention **ysun figma** in your conversation or select the plugin with `/`. Read, edit and export Figma designs through regular tool calls.
+ysun figma requires Figma Desktop and currently supports macOS only. Local canvas operations have no monthly limit and do not count against the official Figma MCP quota.
 
-Paste a layer link and say “Change Register to Join.” The plugin checks the original copy, loads fonts and reads back the result. If the copy has changed, it reports the current value. You can also specify a final size, position, corner radius, solid fill or opacity.
+## Install
 
-Build editable frames with `bridge.compose` to reuse local components, styles and color variables. If creation stops partway, keep the original script and operation ID. A corrected tree can continue in the same native session after the plugin checks the existing layers against the receipt.
-
-**0.41.0 migration**　Read all `figma_design_system` matches at `job.result.value.results[i].items`. Change component queries from `.nodes` to `.items`. Standalone `figma_find_nodes` and `figma_components` still return `.nodes`.
-
-The plugin currently supports macOS only and requires Figma Desktop. It reads and writes designs directly through the desktop app, with no local monthly quota or official MCP quota consumption. Available features still depend on Figma file permissions, editor support and plan eligibility.
-
-Ordinary connection, reading, editing, readback and export use direct MCP calls without mouse or keyboard automation or an API token. Cloud authoring reuses the official Figma connection in Codex: use an existing grant, or sign in when the host requests it. No self-registered OAuth app or hosted backend is required for this workflow.
-
-Direct REST, SCIM/Discovery and Embed API integrations remain optional. Check their separate credentials, app registration, permissions and quotas only when needed. The official connection does not supply credentials for direct REST requests.
-
-Widget and Dev extensions use their actual entrypoints while sharing the native connection and operation journal. The [capability inventory](skills/ysun-figma/references/capabilities.md) separates implementation, live acceptance and account restrictions.
-
-You can also ask Codex to research Figma Community templates directly: search, paginate, read details and inspect image previews without GUI automation.
-
-Several conversations can use the plugin at once. Give each one the intended layer link. Native calls on one file take turns and separate files can run in parallel. Use [conditional edits](skills/ysun-figma/references/concurrency.md) for decisions based on earlier observations.
-
-## How to install
-
-Copy this into Codex:
+Send this message to Codex.
 
 ```text
-Install ysun figma: https://github.com/ysun198/ysun-figma
+Install ysun figma from https://github.com/ysun198/ysun-figma
 ```
 
-Codex prepares the local prerequisites, connects your intended Figma file and verifies it with a real read. Existing sign-in is reused; first Figma sign-in or permission acceptance remains yours. A missing native manifest is imported once. Ordinary use needs no connection code.
+[Installation and updates](docs/INSTALL.md) · [Latest release](https://github.com/ysun198/ysun-figma/releases/latest)
 
-Keep Codex Desktop and Figma Desktop updated to the latest versions.
+## Use the plugin
+
+Mention **ysun figma** in a conversation or select it with `/`. Paste a link to the layer or page you want to work on.
+
+- **Edit copy** — “Change this button from ‘Register’ to ‘Registered’. If the label has already changed, tell me what it says.”
+- **Create a design** — “Build an editable boarding pass using this file’s buttons, text styles and color variables.”
+- **Export** — “Export these two frames as separate 2× PNGs. Use the frame names as filenames.”
+
+**Working across conversations** — Give each conversation its own target link. Different files can run in parallel. Native operations on one file run in sequence. If two conversations edit the same field, specify the old value so the plugin can [check it before writing](skills/ysun-figma/references/concurrency.md).
+
+**Resuming a design** — Keep the original script and operation ID when building with [`bridge.compose`](skills/ysun-figma-create-design/SKILL.md#continue-an-interrupted-tree). In the same plugin instance, Codex can continue creating missing layers once the existing layer structure matches the composition receipt.
 
 ## Contact and feedback
 
-Contact the author at [981118963@qq.com](mailto:981118963@qq.com) with issues or suggestions, or submit a PR.
+[Open an issue](https://github.com/ysun198/ysun-figma/issues), submit a pull request or email [981118963@qq.com](mailto:981118963@qq.com).
 
-Learn more about [installation and updates](docs/INSTALL.md), [architecture](docs/ARCHITECTURE.md), [privacy and access](docs/PRIVACY.md) and [third-party notices](NOTICE.md).
+[Architecture](docs/ARCHITECTURE.md) · [Privacy and access](docs/PRIVACY.md) · [Third-party notices](NOTICE.md)
 
 ## Support the author
 
@@ -53,9 +45,9 @@ Learn more about [installation and updates](docs/INSTALL.md), [architecture](doc
 <p align="center">
   <img src="https://raw.githubusercontent.com/ysun198/ysun-figma/main/docs/assets/wechat-sponsor.png" alt="WeChat payment QR code" width="240" />
   <br />
-  WeChat（微信）
+  WeChat
 </p>
 
 ---
 
-MIT licensed. Independently developed; not affiliated with Figma or OpenAI.
+Released under the MIT license. This independent project has no affiliation with Figma or OpenAI.
