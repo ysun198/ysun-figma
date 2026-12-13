@@ -58,7 +58,7 @@ function compilePlugin(directory = root) {
     ...manifest,
     name: 'ysun figma · Dev API',
     id: profiles.dev.pluginId,
-    main: 'code.js',
+    main: profiles.dev.main,
     editorType: ['figma', 'dev'],
     capabilities: ['inspect', 'codegen', 'textreview'],
     codegenLanguages: [
@@ -70,7 +70,7 @@ function compilePlugin(directory = root) {
     ...manifest,
     name: 'ysun figma · Widget API',
     id: profiles.widget.pluginId,
-    main: 'code.js',
+    main: profiles.widget.main,
     editorType: ['figma', 'figjam'],
     containsWidget: true,
     widgetApi: '1.0.0',

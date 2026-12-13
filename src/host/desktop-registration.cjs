@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { profiles, profileInfo } = require('./native-profiles.cjs');
+const { installedProfiles } = require('./native-profiles.cjs');
 const { bridgeStateDirectory, privateDirectory } = require('./state.cjs');
 
 function readRegistration({ home = os.homedir() } = {}) {
@@ -37,16 +37,7 @@ function readRegistration({ home = os.homedir() } = {}) {
     new Set(entries.map((entry) => entry.id)).size !== entries.length
   )
     throw new Error('desktop_registration_schema_changed');
-  const requested = Object.keys(profiles)
-    .map((name) => profileInfo(name))
-    .filter((p) => fs.existsSync(p.manifestPath));
-  const changes = requested.filter(({ pluginId, manifestPath }) => {
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    if (
-      manifest.id !== pluginId ||
-      !fs.existsSync(path.join(path.dirname(manifestPath), manifest.main))
-    )
-      throw new Error('desktop_native_manifest_invalid');
+  const changes = installedProfiles().filter(({ pluginId, manifestPath }) => {
     const matches = entries.filter(
       (entry) =>
         entry.manifestPath === manifestPath ||

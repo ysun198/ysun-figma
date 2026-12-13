@@ -7,9 +7,17 @@ const {
   writePrivateFile,
 } = require('./private-state.cjs');
 const profiles = Object.freeze({
-  default: { pluginId: require('../../manifest.json').id, directory: 'plugin' },
-  dev: { pluginId: '1700203379527851322', directory: 'dev' },
-  widget: { pluginId: '1700202761156255033', directory: 'widget' },
+  default: {
+    pluginId: require('../../manifest.json').id,
+    directory: 'plugin',
+    main: 'plugin-runtime.js',
+  },
+  dev: { pluginId: '1700203379527851322', directory: 'dev', main: 'code.js' },
+  widget: {
+    pluginId: '1700202761156255033',
+    directory: 'widget',
+    main: 'code.js',
+  },
 });
 // Use the same single loopback endpoint for the iframe and the companion.
 // A separate development manifest can run alongside the installed build.
@@ -27,7 +35,8 @@ function profileInfo(name = 'default') {
   const profile = profiles[name];
   return {
     name,
-    ...profile,
+    pluginId: profile.pluginId,
+    directory: profile.directory,
     manifestPath: path.join(
       bridgeStateDirectory(),
       profile.directory,
@@ -61,41 +70,100 @@ function savedDefinition() {
     );
   return fs.readFileSync(file, 'utf8');
 }
-function installExtraProfiles(sourceRoot, selected = ['dev', 'widget']) {
-  for (const name of selected) {
-    const source = path.join(sourceRoot, 'profiles', name);
-    if (!fs.existsSync(path.join(source, 'manifest.json'))) continue;
-    const destination = path.join(bridgeStateDirectory(), name);
-    privateDirectory(destination);
-    for (const file of ['manifest.json', 'code.js', 'ui.html']) {
-      const raw = fs.readFileSync(path.join(source, file));
-      const bytes =
-        name === 'widget' && file === 'code.js'
-          ? Buffer.from(widgetCode(raw.toString(), savedDefinition()))
-          : raw;
-      const target = path.join(destination, file);
-      if (!fs.existsSync(target) || !fs.readFileSync(target).equals(bytes))
-        writePrivateFile(target, bytes);
-      if ((fs.statSync(target).mode & 0o777) !== 0o600)
-        fs.chmodSync(target, 0o600);
-    }
-  }
-}
-function extraProfilesInstalled(sourceRoot) {
-  return ['dev', 'widget'].every((name) => {
-    const source = path.join(sourceRoot, 'profiles', name);
-    if (!fs.existsSync(path.join(source, 'manifest.json'))) return true;
-    return ['manifest.json', 'code.js', 'ui.html'].every((file) => {
-      const target = path.join(bridgeStateDirectory(), name, file);
-      const raw = fs.readFileSync(path.join(source, file));
-      const expected =
-        name === 'widget' && file === 'code.js'
-          ? Buffer.from(widgetCode(raw.toString(), savedDefinition()))
-          : raw;
-      return fs.existsSync(target) && fs.readFileSync(target).equals(expected);
-    });
+// The host defines the three Figma entrypoints. A manifest describes this
+// layout, but is never used as a source of additional filesystem paths.
+function profileFiles(name, state) {
+  const { directory, main } = profiles[name];
+  const folder = path.join(state, directory);
+  const dir = fs.lstatSync(folder, { throwIfNoEntry: false });
+  if (dir && !dir.isDirectory())
+    throw new Error('Expected a native plugin directory at ' + folder);
+  return ['manifest.json', main, 'ui.html'].map((file) => {
+    const entry = path.join(directory, file);
+    const target = path.join(state, entry);
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (stat && !stat.isFile())
+      throw new Error('Expected a regular native plugin file at ' + target);
+    return { file, entry, target, stat };
   });
 }
+
+function installedProfiles() {
+  const state = bridgeStateDirectory();
+  return Object.keys(profiles).flatMap((name) => {
+    const files = profileFiles(name, state);
+    const [manifest] = files;
+    if (!manifest.stat) return [];
+    const data = JSON.parse(fs.readFileSync(manifest.target, 'utf8'));
+    const profile = profiles[name];
+    if (
+      data.id !== profile.pluginId ||
+      data.main !== profile.main ||
+      data.ui !== 'ui.html' ||
+      files.some((f) => !f.stat)
+    )
+      throw new Error('desktop_native_manifest_invalid');
+    return [profileInfo(name)];
+  });
+}
+
+function nativeEntries(sourceRoot, state, selected) {
+  return (selected ?? Object.keys(profiles)).flatMap((name) => {
+    const source =
+      name === 'default' ? sourceRoot : path.join(sourceRoot, 'profiles', name);
+    if (
+      !selected &&
+      name !== 'default' &&
+      !fs.existsSync(path.join(source, 'manifest.json'))
+    )
+      return [];
+    return profileFiles(name, state).map((entry) => ({
+      ...entry,
+      source: path.join(source, entry.file),
+      widget: name === 'widget' && entry.file === profiles.widget.main,
+    }));
+  });
+}
+
+// The same comparison drives the fast path and repairs. A permission-only
+// mismatch replaces the managed copy atomically, without chmod on its target.
+function nativeChanges(sourceRoot, selected, definition) {
+  const changes = [];
+  for (const { source, target, stat, widget } of nativeEntries(
+    sourceRoot,
+    bridgeStateDirectory(),
+    selected,
+  )) {
+    const raw = fs.readFileSync(source);
+    const bytes = widget
+      ? Buffer.from(widgetCode(raw.toString(), definition ?? savedDefinition()))
+      : raw;
+    if (
+      !stat ||
+      (stat.mode & 0o777) !== 0o600 ||
+      !fs.readFileSync(target).equals(bytes)
+    )
+      changes.push({ target, bytes });
+  }
+  return changes;
+}
+
+function pluginInstalled(sourceRoot) {
+  return nativeChanges(sourceRoot).length === 0;
+}
+
+function applyChanges(changes) {
+  for (const { target, bytes } of changes) {
+    privateDirectory(path.dirname(target));
+    writePrivateFile(target, bytes);
+  }
+}
+
+function installPlugin(sourceRoot) {
+  applyChanges(nativeChanges(sourceRoot));
+  return profileInfo().manifestPath;
+}
+
 function prepareWidget(sourcePath, sourceRoot) {
   if (!path.isAbsolute(sourcePath))
     throw new Error('Widget sourcePath must be absolute');
@@ -105,15 +173,11 @@ function prepareWidget(sourcePath, sourceRoot) {
       'Widget source must be a regular JavaScript file of at most 256 KiB',
     );
   const definition = fs.readFileSync(sourcePath, 'utf8');
-  const base = fs.readFileSync(
-    path.join(sourceRoot, 'profiles/widget/code.js'),
-    'utf8',
-  );
-  widgetCode(base, definition);
+  const changes = nativeChanges(sourceRoot, ['widget'], definition);
   const destination = path.join(bridgeStateDirectory(), 'widget');
   privateDirectory(destination);
   writePrivateFile(path.join(destination, 'definition.js'), definition);
-  installExtraProfiles(sourceRoot, ['widget']);
+  applyChanges(changes);
   return {
     ...profileInfo('widget'),
     definitionSha256: crypto
@@ -128,7 +192,9 @@ module.exports = {
   relayPort,
   profileInfo,
   widgetCode,
-  installExtraProfiles,
-  extraProfilesInstalled,
+  installedProfiles,
+  nativeEntries,
+  installPlugin,
+  pluginInstalled,
   prepareWidget,
 };

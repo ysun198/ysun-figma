@@ -179,9 +179,24 @@ test('REST preflight rejects path injection, unknown parameters and invalid bodi
     /stable operationId/,
   );
 });
+test('missing credentials identify the requested profile before any network request', async (t) => {
+  environment(t);
+  await assert.rejects(
+    rest.verifiedCredentials({ profile: 'org', fetch: assert.fail }),
+    {
+      code: 'REST_AUTH_REQUIRED',
+      phase: 'preflight',
+      message: /Figma org API/,
+    },
+  );
+});
 test('credentials stay private, OAuth refresh is atomic, and verified account identities cannot silently change', async (t) => {
   const root = environment(t),
-    file = path.join(root, 'credential.json');
+    external = path.join(root, 'my credentials'),
+    file = path.join(external, 'credential.json');
+  process.env.FIGMA_PLUGIN_STATE_DIR = path.join(root, 'plugin');
+  fs.mkdirSync(external);
+  fs.chmodSync(external, 0o750);
   fs.writeFileSync(
     file,
     JSON.stringify({
@@ -218,6 +233,8 @@ test('credentials stay private, OAuth refresh is atomic, and verified account id
   assert.equal(calls.length, 2);
   const saved = JSON.parse(fs.readFileSync(file));
   assert.equal(saved.refreshToken, 'new-test-refresh');
+  assert.equal(fs.statSync(external).mode & 0o777, 0o750);
+  assert.deepEqual(fs.readdirSync(external), ['credential.json']);
   assert(!JSON.stringify(rest.authStatus()).includes('test-token'));
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   fs.chmodSync(file, 0o644);
@@ -237,6 +254,33 @@ test('credentials stay private, OAuth refresh is atomic, and verified account id
     }),
     /different account/,
   );
+});
+test('a refresh started before an account change cannot replace the new credential', async (t) => {
+  const root = environment(t);
+  const file = path.join(root, 'account.json');
+  const initial = {
+    type: 'oauth',
+    accessToken: 'first',
+    refreshToken: 'original',
+    clientId: 'client',
+    clientSecret: 'secret',
+    expiresAt: '2020-01-01T00:00:00Z',
+  };
+  fs.writeFileSync(file, JSON.stringify(initial), { mode: 0o600 });
+  rest.configure({ credentialFile: file });
+  const replacement = JSON.stringify({ type: 'pat', accessToken: 'second' });
+  await assert.rejects(
+    rest.verifiedCredentials({
+      fetch: async (url) => {
+        assert(url.endsWith('/refresh'));
+        fs.writeFileSync(file, replacement);
+        return Response.json({ access_token: 'stale', expires_in: 3600 });
+      },
+    }),
+    { code: 'REST_AUTH_CHANGED', phase: 'preflight' },
+  );
+  assert.equal(fs.readFileSync(file, 'utf8'), replacement);
+  assert.equal(rest.credentials().token, 'second');
 });
 test('cloud REST writes share durable deduplication and unknown-outcome barriers with original receipts', async (t) => {
   const root = environment(t);

@@ -12,7 +12,8 @@ const launcher = path.resolve(__dirname, '../scripts/run-node.sh');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'figma runtime '));
   const before = { ...process.env };
-  process.env.FIGMA_PLUGIN_STATE_DIR = path.join(root, 'state with spaces');
+  const state = path.join(root, 'state with spaces');
+  process.env.FIGMA_PLUGIN_STATE_DIR = state;
   t.after(() => {
     for (const key of [
       'FIGMA_PLUGIN_STATE_DIR',
@@ -24,11 +25,11 @@ function fixture(t) {
     }
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return root;
+  return { root, state };
 }
 
 test('shared runtime launcher preserves argument boundaries and reuses an existing runtime', (t) => {
-  const root = fixture(t),
+  const { root } = fixture(t),
     alias = path.join(root, 'existing node');
   fs.symlinkSync(process.execPath, alias);
   const input = 'space \' " $(untrusted) `untrusted`\nnext line';
@@ -76,9 +77,8 @@ test('missing or unsupported runtime requirements stop before executing applicat
 });
 
 test('actual launchd command recovers interrupted activation even after the original runtime path disappears', async (t) => {
-  const root = fixture(t),
-    source = path.join(root, 'source'),
-    state = process.env.FIGMA_PLUGIN_STATE_DIR;
+  const { root, state } = fixture(t),
+    source = path.join(root, 'source');
   fs.mkdirSync(path.join(source, 'scripts'), { recursive: true });
   fs.mkdirSync(path.join(source, 'src/host'), { recursive: true });
   const files = [
