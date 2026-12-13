@@ -104,6 +104,6 @@
     "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAqH4qEc07XOyhjd8aBHKtcjOMqY4N7jp2daPv+jr4zm8=\n-----END PUBLIC KEY-----\n"
   },
   "overrides": {
-    "minimatch": "11.0.1"
+    "minimatch": "11.0.13"
   }
 }
