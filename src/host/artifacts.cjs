@@ -194,10 +194,13 @@ function createArtifacts(directory) {
     for (const name of fs.readdirSync(folder)) {
       const file = path.join(folder, name),
         stat = fs.lstatSync(file);
-      if (!stat.isFile() || retained.has(name)) continue;
+      if (!stat.isFile()) continue;
       const expires = stat.mtimeMs + 24 * 60 * 60 * 1000;
-      if (now > expires) fs.unlinkSync(file);
-      else next = Math.min(next, Math.floor(expires) + 1);
+      // Keep a deadline even when a job owns these bytes. Releasing a job
+      // should not force a directory scan on every ledger transition.
+      if (now <= expires) next = Math.min(next, Math.floor(expires) + 1);
+      else if (retained.has(name)) next = Math.min(next, now + 60000);
+      else fs.unlinkSync(file);
     }
     return next;
   }

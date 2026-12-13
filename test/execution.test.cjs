@@ -1,139 +1,14 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const vm = require('node:vm');
 const crypto = require('node:crypto');
 const test = require('node:test');
 const { readLedger } = require('./helpers/ledger.cjs');
-const { fixture } = require('./helpers/figma.cjs');
-const { createBridgeServer } = require('../src/host/bridge-server.cjs');
+const { connected } = require('./helpers/connected.cjs');
 const { connectionPath, writePrivateJson } = require('../src/host/state.cjs');
 const mcp = require('../build/plugin/src/host/mcp.cjs');
 
-// Execute the shipped MCP, HTTP relay, browser UI and compiled native runtime.
-// Only the Figma API/DOM boundaries are doubles; this is not a rendering test.
-async function connected(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'figma-execution-'));
-  const before = process.env.FIGMA_PLUGIN_STATE_DIR;
-  process.env.FIGMA_PLUGIN_STATE_DIR = directory;
-  const bridge = createBridgeServer({
-    port: 0,
-    databasePath: path.join(directory, 'operations.sqlite'),
-    catalogPath: path.join(directory, 'catalog.json'),
-  });
-  const { url } = await bridge.start();
-  const connection = {
-    url,
-    token: bridge.token,
-    protocolVersion: 3,
-    pid: process.pid,
-  };
-  writePrivateJson(connectionPath(), connection);
-  const f = fixture(),
-    storage = new Map(),
-    elements = new Map();
-  let hidden = 0,
-    ui;
-  const delivered = [];
-  const parent = {
-    postMessage: (packet) => {
-      delivered.push(packet.pluginMessage);
-      void f.figma.ui.onmessage(packet.pluginMessage);
-    },
-  };
-  Object.assign(f.figma, {
-    showUI() {},
-    on() {},
-    notify() {},
-    closePlugin() {},
-    fileKey: 'FixtureFile12',
-    clientStorage: {
-      async getAsync(key) {
-        return storage.get(key);
-      },
-      async setAsync(key, value) {
-        storage.set(key, value);
-      },
-      async deleteAsync(key) {
-        storage.delete(key);
-      },
-    },
-    ui: {
-      hide() {
-        hidden++;
-      },
-      show() {},
-      postMessage(message) {
-        ui.onmessage({ source: parent, data: { pluginMessage: message } });
-      },
-    },
-  });
-  const native = vm.createContext({
-    setTimeout,
-    clearTimeout,
-    figma: f.figma,
-    __html__: '',
-    Uint8Array,
-    console,
-  });
-  vm.runInContext(
-    fs.readFileSync(
-      path.join(__dirname, '../build/plugin/plugin-runtime.js'),
-      'utf8',
-    ),
-    native,
-  );
-  ui = vm.createContext({
-    parent,
-    crypto: crypto.webcrypto,
-    Uint8Array,
-    fetch,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    addEventListener() {},
-    document: {
-      getElementById(id) {
-        if (!elements.has(id))
-          elements.set(id, { value: '', dataset: {}, addEventListener() {} });
-        return elements.get(id);
-      },
-    },
-  });
-  vm.runInContext(
-    fs
-      .readFileSync(path.join(__dirname, '../src/figma/ui.js'), 'utf8')
-      .replace("'http://localhost:38491'", JSON.stringify(url)),
-    ui,
-  );
-  await new Promise((resolve) => setImmediate(resolve));
-  elements.get('pair-code').value = bridge.createPairing().code;
-  await ui.pair();
-  const clientId = vm.runInContext('direct.clientId', ui);
-  assert.equal(hidden, 1);
-  assert.equal(storage.size, 1);
-  t.after(async () => {
-    ui.closePlugin();
-    await bridge.stop();
-    if (before === undefined) delete process.env.FIGMA_PLUGIN_STATE_DIR;
-    else process.env.FIGMA_PLUGIN_STATE_DIR = before;
-    fs.rmSync(directory, { recursive: true, force: true });
-  });
-  return {
-    ...f,
-    bridge,
-    directory,
-    delivered,
-    connection,
-    clientId,
-    call: (name, args = {}) => mcp.callTool(name, { clientId, ...args }),
-  };
-}
 test('concurrent duplicate MCP writes execute once through the shipped HTTP, UI and native pipeline', async (t) => {
   const f = await connected(t),
     before = f.calls.creates;
@@ -196,8 +71,10 @@ test('shipped execution creates once, reads the same nodes and transfers exact b
       'bridge.exportFile("输出 参考.bin", bridge.assets["用户参考.bin"]); return {size: bridge.assets["用户参考.bin"].length};',
     assetPaths: { '用户参考.bin': asset },
     operationId: 'integration-binary',
+    outputDirectory: path.join(f.directory, 'direct'),
   });
   assert.equal(transferred.job.result.value.size, bytes.length);
+  assert.deepEqual(fs.readFileSync(transferred.exportedFiles[0].path), bytes);
   const exported = await mcp.callTool('figma_export', {
     operationId: transferred.job.id,
     outputDirectory: path.join(f.directory, 'exports'),
@@ -390,6 +267,7 @@ test('shipped asset import and lightweight URL inspection share one native resul
   };
   const imported = await f.call('figma_upload_assets', {
     operationId: 'import-svg-contract',
+    parentId: f.initial.id,
     assetPaths: { 'arrow.svg': svg },
     width: 16,
     height: 16,

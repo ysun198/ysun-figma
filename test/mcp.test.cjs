@@ -64,6 +64,33 @@ for (const [reason, code] of [
     assert.deepEqual(calls, ['/v1/desktop/connect']);
   });
 }
+test('a dormant editor diagnostic preserves the original recovery path without replaying anything', async (t) => {
+  const job = {
+    id: 'style-timeout',
+    target: { fileKey: 'CloudFile12' },
+    status: 'outcome_unknown',
+    error: 'Unable to establish connection to Figma after 10 seconds.',
+  };
+  const calls = [];
+  const api = isolatedRuntime(t, {
+    companion: { ensureCompanion: async () => ({}) },
+    'bridge-client': {
+      bridgeRequest: async (_connection, route) => {
+        calls.push(route);
+        return { job };
+      },
+    },
+  });
+  const next = () =>
+    api.toolError(Object.assign(new Error(job.error), { receipt: { job } }))
+      .next;
+  assert.match(next(), /reconcile.*Do not replay/);
+  job.result = { composition: { snapshot: {} } };
+  const receipt = await api.callTool('figma_job', { operationId: job.id });
+  assert.equal(receipt.next, next());
+  assert.match(receipt.next, /action="launch".*resumeFrom/);
+  assert.deepEqual(calls, ['/v1/jobs/style-timeout?wait=0']);
+});
 test('opening a file preserves a failed native connection receipt instead of reporting success', async (t) => {
   let attempts = 0;
   const api = isolatedRuntime(t, {
@@ -73,7 +100,7 @@ test('opening a file preserves a failed native connection receipt instead of rep
         if (route === '/v1/catalog') return { files: [] };
         if (route === '/v1/status?summary=1') return { clients: [] };
         if (route === '/v1/desktop') return { state: 'opened' };
-        if (route === '/v1/desktop/connect') {
+        if (route === '/v1/desktop/open') {
           attempts++;
           return {
             job: {
@@ -485,22 +512,22 @@ test('file opening leaves duplicate native sessions for the agent to disambiguat
     fileKey: 'CloudFile1',
     pluginId: '1675211139174009382',
   }));
-  const api = isolatedRuntime(t, {
-    companion: { ensureCompanion: async () => ({}) },
-    'bridge-client': {
-      bridgeRequest: async (_connection, route) =>
-        route === '/v1/catalog' ? { files: [], status: 'empty' } : { clients },
-    },
-  });
+  const { connected } = require('./helpers/connected.cjs');
+  const first = await connected(t);
+  const other = await first.addFile(first.fileKey);
+  const api = require('../build/plugin/src/host/mcp.cjs');
   const error = await api
-    .callTool('figma_file', { action: 'open', fileKey: 'CloudFile1' })
+    .callTool('figma_file', { action: 'open', fileKey: first.fileKey })
     .then(
       () => assert.fail('must not pick a session'),
       (error) => error,
     );
   const value = api.toolError(error);
   assert.equal(value.code, 'FILE_AMBIGUOUS');
-  assert.equal(value.clients.length, 2);
+  assert.deepEqual(
+    value.clients.map((c) => c.id).sort(),
+    [first.clientId, other.clientId].sort(),
+  );
   const { fileList } = require('../src/host/file-list.cjs');
   const data = fileList(
     { clients },
@@ -1002,9 +1029,13 @@ test('opening a pasted Figma link reuses the verified client with a single scope
       ensureCompanion: async () => ({ status: { clients: [client] } }),
     },
     'bridge-client': {
-      bridgeRequest: async (_connection, route) => {
+      bridgeRequest: async (_connection, route, options) => {
         calls.push(route);
+        assert.deepEqual(JSON.parse(options.body), { fileKey: client.fileKey });
         return {
+          state: 'connected',
+          clientId: client.id,
+          targeting: { instanceId: 'instance-live' },
           files: [{ fileKey: 'CloudFile12', name: 'Design' }],
           catalog: { fileCount: 20000 },
         };
@@ -1019,7 +1050,13 @@ test('opening a pasted Figma link reuses the verified client with a single scope
   const result = await api.callTool('figma_file', input);
   assert.equal(result.clientId, client.id);
   assert.equal(result.file.fileKey, 'CloudFile12');
-  assert.deepEqual(calls, ['/v1/files?fileKey=CloudFile12']);
+  assert.deepEqual(calls, ['/v1/desktop/open']);
+  assert.deepEqual(result.target, {
+    clientId: client.id,
+    fileKey: client.fileKey,
+    instanceId: 'instance-live',
+    nodeId: '2:3',
+  });
   await assert.rejects(
     api.callTool('figma_file', { ...input, fileKey: 'WrongFile12' }),
     /Conflicting/,
@@ -1108,4 +1145,140 @@ test('stdio processes multiple large frames in one read, recovers after an overs
   );
   assert.equal(replies.filter((m) => m.error?.code === -32600).length, 2);
   input.end();
+});
+
+test('a cold edit opens one exact link and pins the returned instance before submitting', async (t) => {
+  const client = {
+    id: 'edit-client-1',
+    fileKey: 'Branch1234',
+    instanceId: 'native-instance',
+    connected: true,
+    pluginId: require('../manifest.json').id,
+  };
+  const requests = [];
+  let rotated = false;
+  const api = isolatedRuntime(t, {
+    companion: { ensureCompanion: async () => ({ status: { clients: [] } }) },
+    'bridge-client': {
+      bridgeRequest: async (_connection, route, options) => {
+        requests.push(route);
+        if (route === '/v1/desktop/open') {
+          assert.deepEqual(JSON.parse(options.body), {
+            fileKey: client.fileKey,
+          });
+          return {
+            clientId: client.id,
+            native: { instanceId: client.instanceId },
+            files: [],
+          };
+        }
+        if (route === '/v1/status?summary=1&clientsOnly=1')
+          return {
+            clients: [
+              rotated ? { ...client, instanceId: 'replacement' } : client,
+            ],
+          };
+        assert.equal(route, '/v1/jobs');
+        const body = JSON.parse(options.body);
+        assert.equal(body.options.rootId, '1:4');
+        assert.equal(body.target.instanceId, client.instanceId);
+        assert.equal(body.target.fileKey, client.fileKey);
+        assert.equal(body.kind, 'edit');
+        return {
+          job: {
+            id: body.operationId,
+            target: body.target,
+            status: 'succeeded',
+            result: { value: { verified: true } },
+          },
+        };
+      },
+    },
+  });
+  const input = {
+    figmaUrl:
+      'https://www.figma.com/design/Parent12/branch/Branch1234/Copy?node-id=1-4',
+    set: { name: 'Revised' },
+  };
+  await api.callTool('figma_edit', input);
+  assert.deepEqual(requests, [
+    '/v1/desktop/open',
+    '/v1/status?summary=1&clientsOnly=1',
+    '/v1/jobs',
+  ]);
+  rotated = true;
+  await assert.rejects(api.callTool('figma_edit', input), {
+    code: 'FIGMA_TARGET_CHANGED',
+  });
+  assert.equal(requests.filter((r) => r === '/v1/jobs').length, 1);
+});
+test('a lost edit response is recovered by ID with at most one extra read and no replay', async (t) => {
+  const client = {
+    id: 'edit-client-1',
+    fileKey: 'File1234',
+    instanceId: 'native-instance',
+    connected: true,
+    pluginId: require('../manifest.json').id,
+  };
+  let mode, job, requests;
+  const api = isolatedRuntime(t, {
+    companion: {
+      ensureCompanion: async () => ({ status: { clients: [client] } }),
+    },
+    'bridge-client': {
+      bridgeRequest: async (_connection, route, options) => {
+        requests.push(route);
+        if (route === '/v1/jobs') {
+          const body = JSON.parse(options.body);
+          job = {
+            id: body.operationId,
+            status: 'queued',
+            target: body.target,
+            kind: body.kind,
+            options: body.options,
+          };
+          if (mode === 'refused')
+            throw Object.assign(new Error('refused'), { statusCode: 429 });
+          if (mode === 'poll') return { job };
+          throw Error('lost reply');
+        }
+        if (mode === 'poll' && requests.length === 2)
+          throw Error('lost polling response');
+        assert.ok(route.startsWith('/v1/jobs/' + job.id + '?wait='));
+        if (mode === 'unreachable') throw Error('offline');
+        return {
+          job: {
+            ...job,
+            status: 'succeeded',
+            result: { value: { verified: true } },
+          },
+        };
+      },
+    },
+  });
+  const input = {
+    figmaUrl: 'https://www.figma.com/design/File1234/name?node-id=2-7',
+    set: { width: 150 },
+  };
+  for (mode of ['submit', 'poll', 'refused', 'unreachable']) {
+    requests = [];
+    if (mode === 'refused' || mode === 'unreachable') {
+      await assert.rejects(
+        api.callTool('figma_edit', input),
+        (err) =>
+          err.operationId === job.id &&
+          err.phase === (mode === 'refused' ? 'preflight' : 'submitted'),
+      );
+    } else {
+      const result = await api.callTool('figma_edit', input);
+      assert.equal(result.job.id, job.id);
+      assert.equal(result.recovered, true);
+      assert.equal(result.job.status, 'succeeded');
+    }
+    assert.equal(requests.filter((r) => r === '/v1/jobs').length, 1);
+    assert.equal(
+      requests.length,
+      mode === 'refused' ? 1 : mode === 'poll' ? 3 : 2,
+    );
+  }
 });

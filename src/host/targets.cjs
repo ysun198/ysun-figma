@@ -31,7 +31,7 @@ function parseFigmaUrl(value) {
   const nodeId = nodes.length
     ? nodes[0].replace(/(\d+)-(\d+)/g, '$1:$2')
     : undefined;
-  if (nodeId && !/^(?:I)?\d+:\d+(?:;\d+:\d+)*$/.test(nodeId))
+  if (nodes.length && !/^(?:I)?\d+:\d+(?:;\d+:\d+)*$/.test(nodeId))
     throw new Error('invalid Figma node ID');
   return { fileKey, nodeId };
 }
@@ -57,14 +57,18 @@ function targetIdentity(client) {
     ...(client.fileKeys?.length ? { fileKeys: client.fileKeys } : {}),
   };
 }
+function pinnedTarget({ clientId, fileKey, instanceId }, nodeId) {
+  return clientId && fileKey && instanceId
+    ? { clientId, fileKey, instanceId, ...(nodeId ? { nodeId } : {}) }
+    : null;
+}
 function sameFile(left, right) {
   const leftKeys = [left.fileKey, ...(left.fileKeys || [])].filter(Boolean);
   const rightKeys = [right.fileKey, ...(right.fileKeys || [])].filter(Boolean);
   if (leftKeys.length && rightKeys.length)
     return leftKeys.some((key) => rightKeys.includes(key));
-  if (left.fileKey && right.fileKey) return left.fileKey === right.fileKey;
   return (
-    left.clientId === right.clientId ||
+    !!(left.clientId && left.clientId === right.clientId) ||
     !!(left.documentId && left.documentId === right.documentId)
   );
 }
@@ -79,7 +83,7 @@ function targetLink(input) {
     throw new Error('conflicting Figma file keys');
   if (
     (link?.nodeId && input.nodeId && link.nodeId !== input.nodeId) ||
-    (link?.nodeId && input.nodeIds?.length)
+    (link?.nodeId && input.nodeIds)
   )
     throw new Error('choose the URL node or explicit node IDs');
   return link;
@@ -110,6 +114,13 @@ function resolveTarget(input, clients) {
     clients,
   );
   matches = preferOrdinaryProfile(input, matches);
+  if (!matches.length && input.instanceId)
+    throw Object.assign(
+      new Error(
+        'The pinned file and instance are no longer connected. Reopen the original file.',
+      ),
+      { code: 'FIGMA_TARGET_CHANGED' },
+    );
   if (!matches.length)
     throw new Error(
       'No matching connected Figma file. Open the file and run the plugin.',
@@ -123,6 +134,23 @@ function resolveTarget(input, clients) {
     );
   const requestedFileKey = input.fileKey || link?.fileKey;
   const target = targetIdentity(matches[0]);
+  if (input.instanceId && input.instanceId !== target.instanceId)
+    throw Object.assign(
+      new Error(
+        'The pinned Figma instance changed. Resolve the original file again.',
+      ),
+      {
+        code: 'FIGMA_TARGET_CHANGED',
+        body: {
+          expected: {
+            clientId: input.clientId,
+            fileKey: requestedFileKey,
+            instanceId: input.instanceId,
+          },
+          actual: target,
+        },
+      },
+    );
   return {
     clientId: matches[0].id,
     nodeId: input.nodeId || link?.nodeId,
@@ -145,8 +173,10 @@ function resolveTarget(input, clients) {
 }
 module.exports = {
   parseFigmaUrl,
+  targetLink,
   resolveTarget,
   matchingClients,
   targetIdentity,
+  pinnedTarget,
   sameFile,
 };

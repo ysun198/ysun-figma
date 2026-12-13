@@ -1,6 +1,7 @@
 function createAssetQueries({
   bridge,
   describe,
+  exportedFiles,
   figma,
   identity,
   issues,
@@ -10,6 +11,19 @@ function createAssetQueries({
   roots,
   safe,
 }) {
+  // A script can issue many queries. Allocate from the job's actual outputs
+  // at delivery time, including files explicitly named by the caller.
+  function saveGenerated(stem, extension, bytes, mimeType) {
+    let name;
+    let index = 1;
+    do {
+      const suffix = (index === 1 ? '' : '-' + index) + '.' + extension;
+      name = stem.slice(0, 120 - suffix.length) + suffix;
+      index++;
+    } while (exportedFiles.some((file) => file.name === name));
+    bridge.exportFile(name, bytes, mimeType);
+    return name;
+  }
   function videoExportSettings(node, args, format) {
     const settings = {};
     if (node.type !== 'FRAME' || node.parent?.type !== 'PAGE')
@@ -30,17 +44,20 @@ function createAssetQueries({
 
     return settings;
   }
-  function exportSettings(node, args, format) {
+  function rasterScale(node, args, fallbackLimit) {
+    const scale = args.scale ?? 1;
+    if (!args.preview && args.scale != null && args.maxDimension == null)
+      return scale;
+    const limit = args.maxDimension ?? fallbackLimit;
+    const box = node.absoluteRenderBounds || node.absoluteBoundingBox || node;
+    return Math.min(scale, limit / Math.max(box.width || 1, box.height || 1));
+  }
+  function exportSettings(node, args, format, fallbackLimit = 1600) {
     const settings = { format };
     if (['PNG', 'JPG'].includes(format)) {
-      const box = node.absoluteRenderBounds || node.absoluteBoundingBox || node;
       settings.constraint = {
         type: 'SCALE',
-        value: Math.min(
-          args.scale ?? 1,
-          (args.maxDimension ?? 1600) /
-            Math.max(box.width || 1, box.height || 1),
-        ),
+        value: rasterScale(node, args, fallbackLimit),
       };
     }
     if (format === 'SVG') Object.assign(settings, svgOptions(args));
@@ -72,11 +89,6 @@ function createAssetQueries({
       bytes = new Uint8Array(text.length);
       for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
     }
-    const name =
-      (args.preview ? 'preview-' : 'node-') +
-      node.id.replace(/[^A-Za-z0-9_-]/g, '-') +
-      '.' +
-      (format === 'JSON_REST_V1' ? 'json' : format.toLowerCase());
     const mimeType = {
       PNG: 'image/png',
       JPG: 'image/jpeg',
@@ -87,10 +99,17 @@ function createAssetQueries({
       WEBM: 'video/webm',
       JSON_REST_V1: 'application/json',
     }[format];
-    bridge.exportFile(name, bytes, mimeType);
+    const exportName = saveGenerated(
+      (args.preview ? 'preview-' : 'node-') +
+        node.id.replace(/[^A-Za-z0-9_-]/g, '-'),
+      format === 'JSON_REST_V1' ? 'json' : format.toLowerCase(),
+      bytes,
+      mimeType,
+    );
     return {
       file: identity(),
       node: describe(node),
+      exportName,
       format,
       settings,
       bytes: bytes.length,
@@ -98,7 +117,6 @@ function createAssetQueries({
         ? {
             nodeId: node.id,
             name: node.name,
-            exportName: name,
             scope:
               'Native REST-shaped node data; not a .fig file or a guaranteed round-trip backup',
           }
@@ -120,19 +138,9 @@ function createAssetQueries({
     );
   }
   function renderSettings(node, args) {
-    const box = node.absoluteRenderBounds || node.absoluteBoundingBox || node;
-    const scale = Math.min(
-      args.scale ?? 1,
-      (args.maxDimension ?? 4096) / Math.max(box.width || 1, box.height || 1),
-    );
-    const fallback = {
-      format: args.format || 'PNG',
-      ...(['PNG', 'JPG'].includes(args.format || 'PNG')
-        ? { constraint: { type: 'SCALE', value: scale } }
-        : {}),
-    };
-    if (args.format || args.scale !== undefined) return [fallback];
-    return node.exportSettings?.length ? node.exportSettings : [fallback];
+    if (!args.format && args.scale === undefined && node.exportSettings?.length)
+      return node.exportSettings;
+    return [exportSettings(node, args, args.format || 'PNG', 4096)];
   }
   async function renderNode(node, args) {
     const rendered = [];
@@ -151,14 +159,12 @@ function createAssetQueries({
       const bytes = await nativeRead('exportAsync', node.id, () =>
         node.exportAsync(settings),
       );
-      const name =
-        'render-' +
-        node.id.replace(/[^A-Za-z0-9_-]/g, '-') +
-        '-' +
-        index +
-        '.' +
-        settings.format.toLowerCase();
-      bridge.exportFile(name, bytes, mime[settings.format]);
+      const name = saveGenerated(
+        'render-' + node.id.replace(/[^A-Za-z0-9_-]/g, '-') + '-' + index,
+        settings.format.toLowerCase(),
+        bytes,
+        mime[settings.format],
+      );
       rendered.push({
         nodeId: node.id,
         name,
@@ -194,8 +200,12 @@ function createAssetQueries({
     const bytes = await nativeRead('exportAsync', node.id, () =>
       node.exportAsync(settings),
     );
-    const name = 'vector-' + node.id.replace(/[^A-Za-z0-9_-]/g, '-') + '.svg';
-    bridge.exportFile(name, bytes, 'image/svg+xml');
+    const name = saveGenerated(
+      'vector-' + node.id.replace(/[^A-Za-z0-9_-]/g, '-'),
+      'svg',
+      bytes,
+      'image/svg+xml',
+    );
     state.vectorAssets.push({ nodeId: node.id, name, bytes: bytes.length });
   }
   function imagePaints(node) {
@@ -244,8 +254,12 @@ function createAssetQueries({
         image.getBytesAsync(),
       );
       const [extension, mimeType] = imageFormat(bytes);
-      const name = 'source-' + state.sources.length + '.' + extension;
-      bridge.exportFile(name, bytes, mimeType);
+      const name = saveGenerated(
+        'source-' + state.sources.length,
+        extension,
+        bytes,
+        mimeType,
+      );
       state.sources.push({
         name,
         imageHash: paint.imageHash,

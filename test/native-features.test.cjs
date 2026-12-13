@@ -100,6 +100,38 @@ function graph() {
     queries: createDesignQueries(figma, bridge),
   };
 }
+test('page constraints check every node before inspection or export', async () => {
+  const f = graph();
+  const foreign = f.add('4:1', 'FRAME', 'Panel', { parent: f.second });
+  const pageId = f.first.id;
+  for (const query of [
+    f.queries.inspect,
+    f.queries.context,
+    f.queries.downloadAssets,
+  ]) {
+    await assert.rejects(
+      query({ pageId, nodeIds: [f.frame.id, foreign.id] }),
+      /another page: 4:1/,
+    );
+    await assert.rejects(
+      query({ pageId, nodeId: foreign.id }),
+      /another page: 4:1/,
+    );
+  }
+  assert.equal(f.renderSettings.length, 0);
+  assert.equal(f.files.length, 0);
+  const child = f.add('3:1', 'TEXT', 'Leaf', { parent: f.frame });
+  const nodeIds = [child.id, f.frame.id];
+  const { nodes } = await f.queries.inspect({ pageId, nodeIds });
+  assert.deepEqual(
+    nodes.map((n) => n.id),
+    nodeIds,
+  );
+  await f.queries.downloadAssets({ pageId, nodeIds: [f.frame.id] });
+  assert.equal(f.files.length, 1);
+  assert.deepEqual(f.loads, []);
+});
+
 test('vector-only asset discovery does not read disabled text image fills', async () => {
   const f = graph();
   f.frame.children.push(
@@ -152,11 +184,11 @@ test('design-system component scope follows the declared page default and explic
     );
   const query = { queries: [{ entity: 'component', query: 'Button' }] };
   assert.equal(
-    (await f.queries.designSystem(query)).results[0].nodes.length,
+    (await f.queries.designSystem(query)).results[0].items.length,
     1,
   );
   assert.equal(
-    (await f.queries.designSystem({ ...query, scope: 'file' })).results[0].nodes
+    (await f.queries.designSystem({ ...query, scope: 'file' })).results[0].items
       .length,
     2,
   );
@@ -389,6 +421,122 @@ test(
     assert(value.nativeReads.getCSSAsync.elapsedMs >= 1900);
   },
 );
+test('context captures the bounded native tree before optional component and CSS reads', async () => {
+  const f = graph();
+  const hidden = f.add('I5:92;1:139', 'TEXT', 'Open', {
+    visible: false,
+    characters: '↗',
+  });
+  const main = f.add('1:133', 'COMPONENT', 'Event', {
+    children: [{ id: '1:139' }],
+  });
+  const event = f.add('5:92', 'INSTANCE', 'Event', {
+    children: [hidden],
+    overrides: [{ id: hidden.id, overriddenFields: ['characters'] }],
+    getMainComponentAsync: async () => {
+      event.children = [];
+      return main;
+    },
+  });
+  f.frame.children = [event];
+  f.frame.getCSSAsync = async () => {
+    hidden.characters = 'changed';
+    return { display: 'flex' };
+  };
+  const value = await f.queries.context({
+    nodeId: f.frame.id,
+    includeScreenshot: false,
+  });
+  const instance = value.nodes[0].children[0];
+  assert.equal(value.visited, 3);
+  assert.equal(instance.children[0].characters, '↗');
+  assert.equal(instance.children[0].visible, false);
+  assert.deepEqual(instance.overrides, event.overrides);
+  assert.equal(instance.component.id, main.id);
+  assert.equal(value.nodes[0].css.display, 'flex');
+  assert.equal(value.sparse, false);
+});
+test('each CSS read restores native instance traversal even when the reported flag never changes', async () => {
+  const f = graph();
+  let reported = false,
+    filtered = false;
+  Object.defineProperty(f.figma, 'skipInvisibleInstanceChildren', {
+    get: () => reported,
+    set(value) {
+      filtered = reported = value;
+    },
+  });
+  const hidden = f.add('I5:92;1:139', 'TEXT', 'Open', {
+    visible: false,
+    getCSSAsync: async () => {
+      if (filtered) throw new Error('sublayer does not exist');
+      return { color: 'black' };
+    },
+  });
+  f.frame.children = [hidden];
+  f.frame.getCSSAsync = async () => {
+    filtered = true;
+    return {};
+  };
+  const options = { nodeId: f.frame.id, includeScreenshot: false };
+  const context = await f.queries.context(options);
+  assert.deepEqual(context.nodes[0].children[0].css, { color: 'black' });
+  assert.equal(context.sparse, false);
+  assert.equal(context.nativeReads.getCSSAsync.calls, 2);
+  assert.equal(filtered, false);
+  f.figma.skipInvisibleInstanceChildren = true;
+  f.frame.getCSSAsync = async () => {
+    filtered = false;
+    throw new Error('CSS unavailable');
+  };
+  const sparse = await f.queries.context({ ...options, depth: 0 });
+  assert.equal(sparse.issues[0].field, 'css');
+  assert.equal(filtered, true);
+  assert.equal(reported, true);
+});
+test('an incomplete instance reports its own direct count and the main count without inventing children', async () => {
+  const f = graph();
+  const main = f.add('1:133', 'COMPONENT', 'Event', {
+    children: ['Time', 'Accent', 'Description', 'Open'].map((name, i) => ({
+      name,
+      id: '1:' + (134 + i),
+      visible: i !== 3,
+    })),
+  });
+  const event = f.add('5:92', 'INSTANCE', 'Event', {
+    children: main.children
+      .slice(0, 3)
+      .map((child) => ({ ...child, id: 'I5:92;' + child.id, type: 'TEXT' })),
+    getMainComponentAsync: async () => main,
+  });
+  const options = {
+    nodeId: event.id,
+    includeScreenshot: false,
+    includeCSS: false,
+  };
+  const value = await f.queries.context(options);
+  assert.equal(value.truncated, false);
+  assert.equal(value.sparse, true);
+  assert.equal(value.nodes[0].childCount, 3);
+  assert.equal(value.nodes[0].children.length, 3);
+  assert.equal(value.nodes[0].component.id, main.id);
+  assert.equal(value.issues[0].field, 'children');
+  assert.equal(value.issues[0].nodeId, event.id);
+  assert.equal(value.issues[0].instanceChildCount, 3);
+  assert.equal(value.issues[0].mainChildCount, 4);
+  assert.equal(value.nativeReads.getMainComponentAsync.calls, 1);
+  event.children.push({
+    id: 'I5:92;1:139',
+    type: 'TEXT',
+    name: 'Open',
+    visible: false,
+  });
+  assert.equal((await f.queries.context(options)).sparse, false);
+  const limited = await f.queries.context({ ...options, maxNodes: 2 });
+  assert.equal(limited.truncated, true);
+  assert.deepEqual(limited.issues, []);
+  assert.deepEqual(f.loads, []);
+});
 test('component discovery reads variant properties on their owner, avoiding an invalid variant getter', async () => {
   const f = graph(),
     set = f.add('3:1', 'COMPONENT_SET', 'Button', {
@@ -728,6 +876,29 @@ test('asset downloads preserve explicit native settings and deduplicate original
   delete f.frame.exportSettings;
   await f.queries.downloadAssets({ nodeId: f.frame.id, includeRaw: false });
   assert.equal(f.renderSettings[1].constraint.value, 4096 / 8000);
+});
+test('single and batch raster exports use the requested scale unless explicitly bounded', async () => {
+  const f = graph(),
+    nodeId = f.frame.id;
+  f.frame.exportSettings = [{ format: 'SVG' }];
+  for (const method of ['exportNode', 'downloadAssets']) {
+    for (const format of ['PNG', 'JPG']) {
+      for (const scale of [1, 2]) {
+        const args = { nodeId, format, scale };
+        await f.queries[method](args);
+        assert.deepEqual(f.renderSettings.at(-1), {
+          format,
+          constraint: { type: 'SCALE', value: scale },
+        });
+        await f.queries[method]({ ...args, maxDimension: 4096 });
+        assert.equal(f.renderSettings.at(-1).constraint.value, 4096 / 8000);
+      }
+    }
+  }
+  await f.queries.exportNode({ nodeId });
+  assert.equal(f.renderSettings.at(-1).constraint.value, 1600 / 8000);
+  await f.queries.screenshot({ nodeId, scale: 2 });
+  assert.equal(f.renderSettings.at(-1).constraint.value, 1600 / 8000);
 });
 test('explicit render overrides native settings and vector subtrees export without boolean-child duplication', async () => {
   const f = graph(),
@@ -1421,4 +1592,119 @@ test('an outstanding legacy search cursor can finish after upgrading the plugin'
   assert.equal(result.nodes[0].id, f.frame.id);
   assert(result.nodes.some((n) => n.id === f.second.id));
   assert.equal(result.cursor, null);
+});
+
+test('one walk serves overlapping component queries with independent limits and continuations', async () => {
+  const f = graph(),
+    pages = f.figma.root.children;
+  for (let i = 2; i < 24; i++) {
+    const id = '1:' + (i + 1);
+    pages.push(
+      f.add(id, 'PAGE', 'P' + i, {
+        children: [],
+        loadAsync: async () => f.loads.push(id),
+      }),
+    );
+  }
+  let projections = 0;
+  for (const [index, p] of pages.entries()) {
+    const id = '5:' + (index + 1);
+    p.children.push(
+      f.add(id, 'INSTANCE', index % 2 ? 'Row / A' : 'Row / B', {
+        parent: p,
+        async getMainComponentAsync() {
+          projections++;
+          return null;
+        },
+      }),
+    );
+  }
+  const queries = [
+    { entity: 'component', query: 'row', limit: 1 },
+    { entity: 'style', query: 'Body' },
+    { entity: 'component', query: 'Row / A', limit: 3 },
+    { entity: 'component', query: 'Row / B' },
+  ];
+  const q = { scope: 'file', queries };
+  const all = await f.queries.designSystem(q);
+  assert.deepEqual(
+    f.loads,
+    pages.map((p) => p.id),
+  );
+  assert.equal(all.nativeReads.loadAsync.calls, 24);
+  assert.equal(projections, 15);
+  assert.equal(all.results[1].items[0].id, 'style');
+  assert.deepEqual(
+    all.results.map((r) => r.query),
+    queries,
+  );
+  for (const row of all.results) {
+    assert(Array.isArray(row.items));
+    for (const key of ['nodes', 'file', 'nativeReads'])
+      assert(!Object.hasOwn(row, key));
+  }
+  for (const k of [0, 2, 3]) {
+    const r = all.results[k],
+      ask = { scope: 'file', queries: [queries[k]] };
+    const one = (await f.queries.designSystem(ask)).results[0];
+    for (const key of [
+      'items',
+      'visited',
+      'limits',
+      'cursor',
+      'truncated',
+      'next',
+    ])
+      assert.deepEqual(r[key], one[key], key);
+    if (!r.cursor) continue;
+    const rest = await f.queries.designSystem({ ...ask, cursor: r.cursor });
+    assert.equal(rest.results[0].items[0].id, k === 0 ? '5:2' : '5:8');
+  }
+  f.loads.length = 0;
+  const early = await f.queries.designSystem({
+    scope: 'file',
+    queries: [queries[0], queries[0]],
+  });
+  assert.deepEqual(f.loads, ['1:1']);
+  assert.equal(early.results[0].cursor, early.results[1].cursor);
+  const defaults = { scope: 'file', maxVisited: 2 };
+  // Visiting the first page and frame consumes both visits before any match.
+  let batch = (await f.queries.designSystem(defaults)).results[0];
+  assert.deepEqual(batch.items, []);
+  const ids = [];
+  while (batch.cursor) {
+    batch = (
+      await f.queries.designSystem({ ...defaults, cursor: batch.cursor })
+    ).results[0];
+    ids.push(...batch.items.map((item) => item.id));
+  }
+  assert.deepEqual(
+    ids,
+    pages.map((_, i) => '5:' + (i + 1)),
+  );
+});
+test('a failed projection does not hide descendants or leak unrelated match issues', async () => {
+  const f = graph(),
+    outer = f.add('9:1', 'INSTANCE', 'Outer', {
+      parent: f.frame,
+      children: [],
+      async getMainComponentAsync() {
+        throw Error('offline main');
+      },
+    });
+  outer.children.push(f.add('9:2', 'COMPONENT', 'Inner', { parent: outer }));
+  f.frame.children.push(outer);
+  const result = await f.queries.designSystem({
+    queries: ['Outer', 'Inner'].map((query) => ({
+      entity: 'component',
+      query,
+    })),
+  });
+  assert.equal(result.results[0].issues[0].nodeId, outer.id);
+  assert.deepEqual(
+    result.results[1].items.map((n) => n.id),
+    ['9:2'],
+  );
+  assert.equal(result.results[1].issueCount, 0);
+  assert.equal(result.issueCount, 1);
 });

@@ -11,6 +11,24 @@ const {
   readDesktopFiles,
   observeDesktop,
 } = require('../src/host/desktop.cjs');
+test(
+  'redirected HOME cannot take over the logged-in Desktop',
+  {
+    skip: process.platform !== 'darwin',
+  },
+  async (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'figma-isolated-'));
+    const previous = process.env.HOME;
+    t.after(() => {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+      fs.rmSync(home, { recursive: true, force: true });
+    });
+    process.env.HOME = home;
+    await assert.rejects(ensureDesktop(), /desktop_registration_home_mismatch/);
+    assert.deepEqual(fs.readdirSync(home), []);
+  },
+);
 test('passive Desktop observation does not create a session or launch an application', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'figma-passive-status-'));
   const previous = process.env.FIGMA_PLUGIN_STATE_DIR;
@@ -120,6 +138,7 @@ test('Desktop file status reads exact URLs without navigation and preserves dupl
                 openFileKey: 'CloudFile12',
                 documentReady: 'complete',
                 editorLoaded: sessionId === 'first',
+                documentVisible: sessionId === 'second',
               },
             },
           };
@@ -133,10 +152,15 @@ test('Desktop file status reads exact URLs without navigation and preserves dupl
   });
   assert.equal(result.complete, true);
   assert.deepEqual(
-    result.files.map((f) => [f.targetId, f.fileKey, f.editorLoaded]),
+    result.files.map((f) => [
+      f.targetId,
+      f.fileKey,
+      f.editorLoaded,
+      f.documentVisible,
+    ]),
     [
-      ['first', 'CloudFile12', true],
-      ['second', 'CloudFile12', false],
+      ['first', 'CloudFile12', true, false],
+      ['second', 'CloudFile12', false, true],
     ],
   );
   assert(
@@ -277,3 +301,46 @@ test(
     assert.equal(fs.existsSync(path.join(root, 'desktop/session.json')), false);
   },
 );
+
+test('passive Desktop discovery keeps only verified URL and load evidence if the editor adapter changes', async () => {
+  const vm = require('node:vm');
+  const url = 'https://www.figma.com/design/CloudFile12/Test?node-id=1-2';
+  const result = await readDesktopFiles({
+    connect: async () => ({
+      async call(method, params) {
+        if (method === 'Target.getTargets')
+          return { targetInfos: [{ type: 'page', targetId: 'first', url }] };
+        if (method === 'Target.attachToTarget') return { sessionId: 'first' };
+        if (method === 'Runtime.enable' || method === 'Target.detachFromTarget')
+          return {};
+        if (method === 'Runtime.evaluate') {
+          const value = vm.runInNewContext(params.expression, {
+            window: {},
+            document: { readyState: 'loading' },
+            location: { href: url },
+            URL,
+          });
+          return { result: { value } };
+        }
+        assert.fail(method);
+      },
+      close() {},
+    }),
+  });
+  assert.equal(result.files.length, 1);
+  assert.equal(result.files[0].url, url.split('?')[0]);
+  assert.equal(result.files[0].documentReady, 'loading');
+  assert.equal(result.files[0].documentVisible, null);
+  assert.equal(result.files[0].editorLoaded, null);
+  assert.equal(result.files[0].saveStatus, null);
+  assert.equal(result.complete, false);
+  assert.equal(result.issues[0].error, 'desktop_editor_not_ready');
+  const { observeEditor } = require('../src/host/editor-reader.js');
+  assert.throws(
+    () =>
+      observeEditor(() => {
+        throw new Error('desktop_file_identity_changed');
+      }),
+    /identity_changed/,
+  );
+});

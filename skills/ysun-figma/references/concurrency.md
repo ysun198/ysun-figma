@@ -1,42 +1,59 @@
 # Conditional edits and concurrent tasks
 
-Use `figma_api(workflow="edit")` for an existing design. Different files progress independently; the same native client executes one operation at a time. Several Codex tasks may share that client without taking a long-lived task lock. Reuse the same native client for one file. Native windows/devices with separate instances and cloud synchronization are not a distributed transaction.
+## Set a known value on one linked layer
+
+Call `figma_edit` directly. Replace this example link with the user's exact node URL.
+
+```json
+{
+  "figmaUrl": "https://www.figma.com/design/Example123/Screen?node-id=1-4",
+  "expect": { "characters": "Register" },
+  "set": { "characters": "Join" }
+}
+```
+
+Use `name`, plain `characters`, `width`, `height`, parent-relative `x` and `y`, `visible`, `opacity` (0–1), `cornerRadius` or a single solid `fill` (#RRGGBB). Supply only desired fields. Include old values you relied on in `expect`, optionally with `parentId` and `type`. A change without an expectation uses the live state at execution. Two unconditional edits to one field apply in turn and the later value wins.
+
+Read `job.result.value.before`, `after`, `changed` and `verified`. An empty changed list means the value already matched. Reuse `job.target` for another operation on that layer. On conflict, inspect `precondition.conflicts` for expected and actual values. Never drop the condition just to force the change through.
+
+For a script or wider read, pass the original link to `figma_file(action="open", figmaUrl=...)` and reuse its `target`. A linked node becomes `bridge.root` even after another task changes selection. For a file-only target provide the reviewed `rootId`. Leave page, selection and viewport alone.
 
 ## Choose the write boundary
 
-For a direct intent such as "increase this frame's width by 8", prefer one native call: resolve the exact root, read its current width inside the body and call `resize` with that value plus 8. Several serialized operations then all apply to live state. Do not send a previously read absolute width or require a cross-call snapshot for a calculation that can stay native. Prepare fonts/assets first and keep the final dependent reads and writes together without intervening awaits where practical.
+| Intent | Approach |
+| --- | --- |
+| Increase this frame's width by 8 | Read the live width and resize in one `figma_run`. Two such operations accumulate. |
+| Decide the new width after reviewing several frames | Observe the fields used in the decision with `figma_snapshot`. Pass the returned job IDs in `ifUnchanged`. |
+| Replace an image or insert an asset | Use `figma_upload_assets` with `nodeId` for replacement or `parentId` for insertion. Match the linked node. Snapshot any layout or paint dependencies. |
+| Wait for another operation | Query `figma_job` with the original operationId. A wait timeout leaves the job active. |
 
-Use a snapshot when the model's decision depends on a prior tool read, such as choosing a new layout after inspecting the existing content. That decision spans calls and needs a stale-state check. A plain absolute assignment or new construction in one coherent call can omit the snapshot when it does not depend on earlier values. Preserve unrelated current properties rather than resending old whole arrays.
+## One live edit
 
-## Read, derive across calls, conditionally write
+For a linked frame, supply this body as `source` with `target` and a fresh UUID as `operationId`. Verify the resulting width and parent. If the layout controls size, inspect its sizing mode before changing it.
 
-1. Resolve the exact client and affected IDs. Assign each task an explicit frame/page root, preserving current page, selection and viewport. Do not use `figma.currentPage` as another task's workspace.
-2. Call `figma_snapshot` with `rootId` and the resource fields the decision depends on. Read the returned `job.result.value`; keep the original `job.id`. Resource kinds are `node`, `variable`, `collection`, `style`. Fields are native data properties, including dotted paths, not methods. Observe `children` when membership/order matters, `characters` and relevant text formatting for text edits, `fills` for paint edits, `manualKeyframeTracks`/`animationStyles`/`timelines` for animation, and shared variables/styles used by the decision. Avoid observing unrelated fields just to obtain a coarse lock.
-3. Submit `figma_run` or `figma_upload_assets` with `ifUnchanged: [snapshotJobId]`. The original successful read receipt supplies the observations; do not reconstruct a token or send modified observed values. Multiple snapshots can cover shared resources. Provide a stable operationId for this intentional edit.
-4. Inspect/export the affected nodes. A successful receipt means execution completed; visual and interaction acceptance still require appropriate evidence.
-
-Example tool inputs, after resolving the exact root ID:
-
-```json
-{"clientId":"exact-client","rootId":"10:2","resources":[{"kind":"node","id":"10:2","fields":["name","fills"]}]}
+```js
+const frame = bridge.root;
+if (!frame || frame.type !== 'FRAME') throw new Error('Expected a frame');
+const before = frame.width;
+frame.resize(before + 8, frame.height);
+return { id: frame.id, parent: frame.parent.id, before, width: frame.width };
 ```
 
-Then `figma_run`:
+On a script failure, `job.result.scene` shows bounded page-root IDs before and after execution. A linked root identifies its owning page. A different `activePageId` shows where raw creations may initially land. Inspect the affected descendants and any unfinished creations before reconciliation. An unchanged list of roots says nothing about changes inside a frame.
 
-```json
-{"clientId":"exact-client","operationId":"rename-frame-once","ifUnchanged":["returned-snapshot-job-id"],"source":"bridge.root.name = args.name; return {id: bridge.root.id, name: bridge.root.name};","args":{"name":"Revised"}}
-```
+## When a decision spans calls
 
-The unique snapshot root supplies `bridge.root`; an explicit run `rootId` overrides the creation destination. `bridge.autoLayout` and asset imports default to that root. Raw native creation still needs `bridge.root.appendChild(node)`; raw API calls retain full access. Root/readOnly are conveniences and trusted declarations, not sandboxes.
+1. Read `figma_snapshot(target, resources=[{kind:"node", id:target.nodeId, fields:["width","layoutMode"]}])`. Use the actual ID. Examine `job.result.value` and retain the original `job.id`. A normal inspect or screenshot ID cannot serve as a snapshot.
+2. Observe the resources that affect your decision. Use `children` for order, `characters` and formatting for text, `fills` for paint, and the relevant `variable`, `collection` or `style` resources for shared state. Dotted property paths are supported. Keep unrelated properties out of the condition.
+3. Send `figma_run` with the same `target`, a new UUID, `ifUnchanged: [snapshotJobId]` and the edit. A unique snapshot root can supply `bridge.root` if no explicit root is present. Multiple roots need an explicit destination. Return actual node IDs, parent IDs and changed properties. Check the rendered result when appearance matters.
 
-## What a condition guarantees
+## Coordination and recovery
 
-The broker resolves original successful snapshot receipts for the exact native instance/file. Immediately before the body, the native executor resolves all resources, compares selected values and node ancestry, then starts the body. Unrelated fields or independent roots do not invalidate each other. Reparenting/deletion rejects stale dependencies. Figma can retain old local variable/collection proxies in ID lookups, so conditions involving those resources use the current native local list for both existence and values. Node-only edits and idle operation do not enumerate variables. There is no per-second lease, task registry, abandoned lock or whole-file revision lock.
+On this machine, native reads and edits on one file take turns. Separate files can progress in parallel. Keep one operation in flight per file when possible. Avoid long waits or an entire-file scan for one node. Preserve unrelated fields when assigning arrays. Prepare fonts and resources first, then repeat critical checks after awaits. `bridge.root` guides creation and `readOnly` is a trusted declaration. Arbitrary scripts retain full API access. Human edits, other plugins and remote sync can intervene. There is no script rollback.
 
-`FIGMA_WRITE_CONFLICT` is a known failure: the user body did not run, no Undo entry was committed, and no uncertain-write barrier is created. Read fresh snapshots, preserve newer changes and derive a new intentional edit with a new operationId. Do not use reconcile for this conflict or silently retry the old desired value. `FIGMA_PRECONDITION_FAILED` means a dependency could not be checked; inspect that error and re-read before writing.
-
-This is optimistic concurrency, not rollback or isolation across an asynchronous script body. Complete font/resource preparation before the final mutation where practical; keep edits coherent and return changed IDs. Humans, other plugins and separate native clients can change content while a script awaits. Observe all actual dependencies and do not claim unobserved state is protected. Snapshot receipts use normal retention; an expired receipt requires a fresh read. Repeating an already accepted operationId retrieves its original result, even if the snapshot later expires.
-
-## Cancellation and lost responses
-
-Queued work can be cancelled before it starts. Cancellation/timeout after native execution starts cannot roll back Figma. Read the original `figma_job`, inspect exact affected content and use `figma_reconcile` only for an uncertain/partial outcome. Never rerun an uncertain write under another ID. If native execution succeeded but output delivery failed, reuse its output through `figma_export`; do not repeat the design edit.
+- `FIGMA_WRITE_CONFLICT` or `FIGMA_PRECONDITION_FAILED` means the body did not run. Selected fields and node ancestry are checked before it starts. Read fresh data, merge newer work and use a new ID. No reconciliation is needed for this conflict.
+- `FIGMA_TARGET_CHANGED` or `FIGMA_SNAPSHOT_UNAVAILABLE` requires verifying the original file and node, then taking fresh snapshots on that instance.
+- `FIGMA_QUEUE_FULL` means the request was refused. Wait for existing jobs, then retry the same inputs. Keep the original ID if you supplied one.
+- Inspect accepted, interrupted or uncertain operations with `figma_job(operationId=..., waitMs=20000)`. IDs are shared across sessions. An identical accepted request returns its receipt. Changing the payload under that ID is a conflict. For a partial `bridge.compose` tree, [continue with resumeFrom](../../ysun-figma-create-design/SKILL.md#continue-an-interrupted-tree) on the same instance. For other uncertain writes reopen the original file with the default profile if disconnected. Inspect the affected IDs, then use `figma_reconcile` with evidence. Never replay an uncertain write under another ID.
+- Use a snapshot promptly. A file retains up to 200 settled results for up to seven days. Other files have separate histories. A burst on this same file can still expire old results.
+- For a delivery error, recover available output with `figma_export`. An archived receipt retains the outcome after payloads and exports expire. Read the current nodes before a new export.

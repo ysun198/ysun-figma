@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { publicEntries } = require('../src/host/installation.cjs');
+const { relayPort, profiles } = require('../src/host/native-profiles.cjs');
 const root = path.join(__dirname, '..');
 const output = path.join(root, 'build/plugin');
 
@@ -19,47 +20,44 @@ function bundleQueries(directory) {
   });
   return (
     outputFiles[0].text +
-    '\nconst createDesignQueries = YSUN_NATIVE_QUERIES.createDesignQueries;\n'
+    '\nconst { createDesignQueries, nativeObservation, ancestry, nodeIndex } = YSUN_NATIVE_QUERIES;\n'
   );
 }
 
-function generatedFiles(directory = root) {
+function compilePlugin(directory = root) {
   const pkg = JSON.parse(fs.readFileSync(path.join(directory, 'package.json')));
+  const readSource = (name) =>
+    fs.readFileSync(path.join(directory, 'src', name), 'utf8');
+  const nativeEntry = readSource('figma/native-runtime.js');
   const nativeSource = [
-    'shared/core.js',
-    'figma/observation.js',
-    'figma/design-queries.js',
-    'figma/script-runtime.js',
-    'figma/widget-runtime.js',
-    'figma/dev-runtime.js',
-    'figma/native-runtime.js',
-  ]
-    .map((name) =>
-      name === 'figma/design-queries.js'
-        ? bundleQueries(directory)
-        : fs.readFileSync(path.join(directory, 'src', name), 'utf8'),
-    )
-    .join('\n');
-  const template = fs.readFileSync(
-    path.join(directory, 'src/figma/ui.template.html'),
-    'utf8',
-  );
+    readSource('shared/core.js'),
+    bundleQueries(directory),
+    readSource('figma/script-runtime.js'),
+    readSource('figma/edit.js'),
+    readSource('figma/compose.js'),
+    readSource('figma/widget-runtime.js'),
+    readSource('figma/dev-runtime.js'),
+    nativeEntry,
+  ].join('\n');
+  const template = readSource('figma/ui.template.html');
   if (template.split('<!-- BRIDGE_SCRIPT -->').length !== 2)
     throw new Error('UI must contain one build insertion point');
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(directory, 'manifest.json')),
+  );
+  const uiScript = readSource('figma/ui.js');
   const ui = template.replace(
     '<!-- BRIDGE_SCRIPT -->',
     () =>
       '<script>\n' +
-      fs.readFileSync(path.join(directory, 'src/figma/ui.js'), 'utf8') +
+      `const relayOrigin = 'http://localhost:${relayPort(manifest)}';\n` +
+      uiScript +
       '\n</script>',
-  );
-  const manifest = JSON.parse(
-    fs.readFileSync(path.join(directory, 'manifest.json')),
   );
   const devManifest = {
     ...manifest,
     name: 'ysun figma · Dev API',
-    id: '1700203379527851322',
+    id: profiles.dev.pluginId,
     main: 'code.js',
     editorType: ['figma', 'dev'],
     capabilities: ['inspect', 'codegen', 'textreview'],
@@ -71,7 +69,7 @@ function generatedFiles(directory = root) {
   const widgetManifest = {
     ...manifest,
     name: 'ysun figma · Widget API',
-    id: '1700202761156255033',
+    id: profiles.widget.pluginId,
     main: 'code.js',
     editorType: ['figma', 'figjam'],
     containsWidget: true,
@@ -105,7 +103,7 @@ function generatedFiles(directory = root) {
     '-' + createHash('sha256').update(icon).digest('hex') + '.svg',
   );
   presentation.composerIcon = presentation.logo = iconPath;
-  return {
+  const files = {
     'plugin.json':
       JSON.stringify({ ...metadata, version: pkg.version }, null, 2) + '\n',
     [iconPath.slice(2)]: icon,
@@ -120,9 +118,13 @@ function generatedFiles(directory = root) {
       'const YSUN_WIDGET_RENDER = null; // YSUN_WIDGET_DEFINITION\n' + code,
     'profiles/widget/ui.html': ui,
   };
+  return { files, programs: { ui: uiScript, native: code, nativeEntry } };
+}
+function generatedFiles(directory) {
+  return compilePlugin(directory).files;
 }
 function build(check = false) {
-  const generated = generatedFiles(),
+  const { files: generated, programs } = compilePlugin(),
     pkg = require('../package.json');
   const iconSource =
     require('../plugin.json').extensions[
@@ -139,20 +141,26 @@ function build(check = false) {
     ),
   };
   if (!check) fs.rmSync(output, { recursive: true, force: true });
-  for (const [file, content] of Object.entries(contents)) {
-    const destination = path.join(output, file),
-      bytes = Buffer.from(content);
+  function emit(destination, content) {
+    const bytes = Buffer.from(content);
     if (check) {
       if (
         !fs.existsSync(destination) ||
         !fs.readFileSync(destination).equals(bytes)
       )
-        throw new Error(`${file} is stale; run npm run build`);
+        throw new Error(
+          `${path.relative(root, destination)} is stale; run npm run build`,
+        );
     } else {
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       fs.writeFileSync(destination, bytes);
     }
   }
+  for (const [file, content] of Object.entries(contents))
+    emit(path.join(output, file), content);
+  // Share the exact programs across test workers before wrapping the UI
+  // in HTML. The test fixture stays outside the distributable plugin.
+  emit(path.join(root, 'build/test-programs.json'), JSON.stringify(programs));
   if (
     check &&
     JSON.stringify(publicEntries(output)) !==

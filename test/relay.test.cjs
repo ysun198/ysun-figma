@@ -1080,6 +1080,18 @@ test('reconciled uncertain operations release capacity while their IDs and recon
     ).status,
     202,
   );
+  assert.equal(
+    (await api.call('/v1/jobs/resolved-operation-0')).body.job.archived,
+    undefined,
+  );
+  const nextClaim = await api.claim(client);
+  assert.equal(nextClaim.body.job.id, 'capacity-after-reconciliation');
+  const result = await api.call(
+    '/v1/jobs/capacity-after-reconciliation/result',
+    { clientId: client.id, ok: true, result: { done: true } },
+    client.token,
+  );
+  assert.equal(result.status, 200);
   const archived = (await api.call('/v1/jobs/resolved-operation-0')).body.job;
   assert.equal(archived.archived, true);
   assert.equal(archived.reconciliation.outcome, 'applied');
@@ -1216,4 +1228,132 @@ test('Buzz native metadata survives pairing and is retained in exact operation t
   });
   assert.equal(result.status, 202);
   assert.equal(result.body.job.target.editorType, 'buzz');
+});
+
+test('simultaneous open requests share only identical launches and native connections, including failure cleanup', async (t) => {
+  const launchStarted = Promise.withResolvers(),
+    finishLaunch = Promise.withResolvers();
+  const connectStarted = Promise.withResolvers(),
+    finishConnect = Promise.withResolvers();
+  const fileKey = 'SameFile1234';
+  let launches = 0,
+    connections = 0;
+  const api = await setup(t, {
+    desktopLaunch: async () => {
+      launches++;
+      launchStarted.resolve();
+      await finishLaunch.promise;
+      return { state: 'opened', fileKey };
+    },
+    nativeConnect: async () => {
+      connections++;
+      if (connections === 1) {
+        connectStarted.resolve();
+        await finishConnect.promise;
+        throw new Error('desktop_editor_not_ready');
+      }
+      const paired = await api.pair('shared-connection', 'Shared', {
+        fileKey,
+        instanceId: 'b'.repeat(32),
+        documentId: 'a'.repeat(32),
+        pluginId: '1675211139174009382',
+      });
+      return {
+        native: { ...api.bridge.clients.get(paired.id), clientId: paired.id },
+        verifiedUrl: 'https://www.figma.com/design/' + fileKey + '/Shared',
+      };
+    },
+  });
+  const open = (extra = {}) =>
+    api.call('/v1/desktop/open', { fileKey, ...extra });
+  const joining = Promise.all([open(), open({ profile: 'default' })]);
+  await launchStarted.promise;
+  try {
+    assert.equal((await open({ restart: true })).status, 409);
+    finishLaunch.resolve();
+    await connectStarted.promise;
+    for (const extra of [
+      { profile: 'dev' },
+      { targetId: 'a-different-renderer' },
+      { clientId: 'another-client' },
+    ])
+      assert.equal((await open(extra)).status, 409);
+    assert.equal((await api.call('/v1/maintenance', {})).status, 409);
+  } finally {
+    finishLaunch.resolve();
+    finishConnect.resolve();
+  }
+  const failed = await joining;
+  assert.equal(launches, 1);
+  assert.deepEqual(
+    failed.map((r) => r.status),
+    [500, 500],
+  );
+  assert.equal(connections, 1);
+  const retried = await open();
+  assert.equal(retried.body.clientId, 'shared-connection');
+  assert.equal((await open()).body.clientId, 'shared-connection');
+  assert.equal(connections, 2);
+  assert.equal(launches, 2);
+});
+
+test('an expired writer can reconnect for inspection without releasing its file barrier', async (t) => {
+  let clock = 20000,
+    api,
+    launches = 0;
+  const fileKey = 'RecoveryFile12';
+  const metadata = {
+    fileKey,
+    pluginId: '1675211139174009382',
+    documentId: 'd'.repeat(32),
+  };
+  api = await setup(t, {
+    now: () => clock,
+    desktopLaunch: async () => {
+      launches++;
+    },
+    nativeConnect: async () => {
+      const paired = await api.pair('reconnected-client', 'Recovery', {
+        ...metadata,
+        instanceId: 'b'.repeat(32),
+      });
+      return {
+        native: { ...api.bridge.clients.get(paired.id), clientId: paired.id },
+        verifiedUrl: 'https://www.figma.com/design/' + fileKey + '/Recovery',
+      };
+    },
+  });
+  const lost = await api.pair('disconnected-client', 'Recovery', {
+    ...metadata,
+    instanceId: 'a'.repeat(32),
+  });
+  const id = 'unknown-original-write';
+  await api.submit(lost.id, { operationId: id });
+  await api.claim(lost);
+  clock += SESSION_TTL_MS + 1;
+  assert.equal(
+    (await api.call('/v1/jobs/' + id)).body.job.status,
+    'outcome_unknown',
+  );
+  for (const extra of [{ restart: true }, { profile: 'dev' }])
+    assert.equal(
+      (await api.call('/v1/desktop/open', { fileKey, ...extra })).status,
+      409,
+    );
+  const opened = await api.call('/v1/desktop/open', { fileKey });
+  assert.equal(opened.status, 200);
+  assert.equal(launches, 1);
+  const clientId = opened.body.clientId;
+  assert.equal(clientId, 'reconnected-client');
+  const rejected = await api.submit(clientId);
+  assert.equal(rejected.status, 409);
+  assert.deepEqual(rejected.body.blockingOperationIds, [id]);
+  assert.equal(
+    (await api.submit(clientId, { options: { readOnly: true } })).status,
+    202,
+  );
+  assert.equal(
+    (await api.call('/v1/jobs/' + id)).body.job.status,
+    'outcome_unknown',
+  );
 });

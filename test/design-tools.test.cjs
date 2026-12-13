@@ -336,3 +336,46 @@ test('trusted read failures do not make a fictitious uncertain write or commit U
   assert.equal(f.calls.creates, creates);
   assert.equal(f.calls.commits, 0);
 });
+
+test('page search uses document metadata, keeps duplicate pages and never opens their contents', async () => {
+  const f = fixture();
+  const pages = Array.from({ length: 32 }, (_, i) => ({
+    id: '0:' + (i + 1),
+    type: 'PAGE',
+    name: i % 10 === 0 ? 'Programme' : 'Other',
+    loadAsync() {
+      assert.fail('page load');
+    },
+    get children() {
+      return assert.fail('read page contents');
+    },
+  }));
+  f.figma.root.children = pages;
+  const query = {
+    scope: 'file',
+    types: ['PAGE'],
+    query: 'programme',
+    maxVisited: 11,
+    limit: 2,
+  };
+  let cursor,
+    count = 0;
+  const ids = [];
+  do {
+    const r = await f.queries.findNodes({ ...query, cursor });
+    assert.deepEqual(r.issues, []);
+    assert.ok(!r.nativeReads.loadAsync);
+    ids.push(...r.nodes.map((n) => n.id));
+    count += r.visited;
+    cursor = r.cursor;
+    assert.ok(count <= 32);
+  } while (cursor);
+  assert.equal(count, 32);
+  assert.deepEqual(ids, ['0:1', '0:11', '0:21', '0:31']);
+  const mixed = await f.queries.findNodes({ types: ['PAGE', 'TEXT'] });
+  assert.deepEqual(
+    mixed.nodes.map((n) => n.type),
+    ['PAGE', 'TEXT'],
+  );
+  assert.equal(f.loads, 1);
+});

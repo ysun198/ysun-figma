@@ -1,3 +1,4 @@
+const { nodeIndex } = require('./resources.js');
 // Per-query serialization, diagnostics and native-read budgets.
 function createQueryCore(figma, bridge, log) {
   const issues = [];
@@ -52,8 +53,7 @@ function createQueryCore(figma, bridge, log) {
       }
     }
   }
-  function complete(value, start = 0) {
-    const observed = issues.slice(start);
+  function complete(value, observed = issues) {
     const truncated =
       !!(
         value.truncated ||
@@ -148,17 +148,27 @@ function createQueryCore(figma, bridge, log) {
       ...(selection.length > 100 ? { selectionTruncated: true } : {}),
     };
   }
+  async function nodesById(ids, pageId) {
+    const nodes = await nodeIndex(figma, ids, nativeRead);
+    return ids.map((id) => {
+      const node = nodes.get(id);
+      if (!node || node.type === 'DOCUMENT')
+        throw new Error('Node not found in this file: ' + id);
+      if (pageId) {
+        let owner = node;
+        while (owner && owner.type !== 'PAGE') owner = owner.parent;
+        if (owner?.id !== pageId)
+          throw new Error('Node is on another page: ' + id);
+      }
+      return node;
+    });
+  }
   async function nodeById(id) {
-    const node = await nativeRead('getNodeByIdAsync', id, () =>
-      figma.getNodeByIdAsync(id),
-    );
-    if (!node || node.type === 'DOCUMENT')
-      throw new Error('Node not found in this file: ' + id);
-    return node;
+    return (await nodesById([id]))[0];
   }
   async function roots(args) {
-    if (args.nodeIds?.length) return Promise.all(args.nodeIds.map(nodeById));
-    if (args.nodeId) return [await nodeById(args.nodeId)];
+    if (args.nodeIds?.length || args.nodeId)
+      return nodesById(args.nodeIds || [args.nodeId], args.pageId);
     if (args.pageId) {
       const page = await nodeById(args.pageId);
       if (page.type !== 'PAGE') throw new Error('pageId must identify a page');

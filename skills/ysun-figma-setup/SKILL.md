@@ -38,7 +38,7 @@ Desktop installation uses the official architecture-specific complete app, verif
 
 ## Verify and continue
 
-Read the returned `clientId`, file URL/key, document/instance and native build, then use `figma_inspect` on that exact target. Report the actual file and a useful observation. For installation alone, keep verification read-only. Carry out the user's requested edit when one was supplied; do not create sample artwork in an unrelated design merely to prove installation.
+Check the returned file URL/key, document, instance and native build. Pass the returned `target` object to `figma_inspect`. Report the actual file and a useful observation. For installation alone, keep verification read-only. Carry out the user's requested edit when one was supplied; do not create sample artwork in an unrelated design merely to prove installation.
 
 Dev/Widget switches can replace the previous iframe. Read the returned identity again; do not send new work to the old client or transfer accepted operations to the new instance. Widget reconnects reuse the actual existing `widgetNodeId` and a stable operation ID.
 

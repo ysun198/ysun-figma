@@ -1,6 +1,7 @@
 // Figma owns both ends of private FIFOs. Broker exit cannot close its debugging
 // pipe or quit the editor; no TCP debugger, copied cookies or Keychain reader.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
@@ -65,6 +66,10 @@ async function observeDesktop() {
 async function start({ restart = false, install = false, beforeRestart } = {}) {
   if (process.platform !== 'darwin')
     throw new Error('Figma Desktop connection requires macOS');
+  // LaunchServices is shared by the login session even when a test process
+  // redirects HOME. Its empty settings cannot authorize replacing Desktop.
+  if (os.homedir() !== os.userInfo().homedir)
+    throw new Error('desktop_registration_home_mismatch');
   privateDirectory(folder());
   const active = await processes();
   let receipt;
@@ -459,6 +464,7 @@ async function readDesktopFiles({
   connect = () => queuedDesktop({ start: observeDesktop }),
 } = {}) {
   const { parseFigmaUrl } = require('./targets.cjs');
+  const { observeEditor, createEditorReader } = require('./editor-reader.js');
   if (fileKey && !/^[A-Za-z0-9]{6,100}$/.test(fileKey))
     throw new Error('Invalid Figma file key');
   const connection = await connect();
@@ -497,8 +503,14 @@ async function readDesktopFiles({
               {
                 expression:
                   '(' +
-                  require('./editor-reader.js').createEditorReader.toString() +
-                  ')().status()',
+                  observeEditor.toString() +
+                  ')(' +
+                  createEditorReader.toString() +
+                  ',' +
+                  JSON.stringify(
+                    require('./native-profiles.cjs').profiles.default.pluginId,
+                  ) +
+                  ')',
                 returnByValue: true,
               },
               sessionId,
@@ -516,11 +528,21 @@ async function readDesktopFiles({
           url.search = '';
           url.hash = '';
           return {
+            ...(state.issue
+              ? {
+                  issue: {
+                    targetId: target.targetId,
+                    fileKey: actual.fileKey,
+                    error: state.issue,
+                  },
+                }
+              : {}),
             file: {
               targetId: target.targetId,
               fileKey: actual.fileKey,
               url: url.href,
               documentReady: state.documentReady,
+              documentVisible: state.documentVisible ?? null,
               editorLoaded: state.editorLoaded,
               saveStatus: state.saveStatus || null,
               ...(state.desktopAdapter
@@ -546,7 +568,7 @@ async function readDesktopFiles({
     );
     for (const result of results) {
       if (result.file) files.push(result.file);
-      else issues.push(result.issue);
+      if (result.issue) issues.push(result.issue);
     }
     if (candidates.length > 20)
       issues.push({

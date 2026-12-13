@@ -7,10 +7,21 @@ const {
   writePrivateFile,
 } = require('./private-state.cjs');
 const profiles = Object.freeze({
-  default: { pluginId: '1675211139174009382', directory: 'plugin' },
+  default: { pluginId: require('../../manifest.json').id, directory: 'plugin' },
   dev: { pluginId: '1700203379527851322', directory: 'dev' },
   widget: { pluginId: '1700202761156255033', directory: 'widget' },
 });
+// Use the same single loopback endpoint for the iframe and the companion.
+// A separate development manifest can run alongside the installed build.
+function relayPort(manifest = require('../../manifest.json')) {
+  const domains = manifest.networkAccess?.allowedDomains;
+  const match =
+    domains?.length === 1 &&
+    /^http:\/\/localhost:([1-9]\d{0,4})$/.exec(domains[0]);
+  if (!match || Number(match[1]) > 65535)
+    throw new Error('Expected a single localhost relay port in manifest.json');
+  return Number(match[1]);
+}
 function profileInfo(name = 'default') {
   if (!Object.hasOwn(profiles, name)) throw new Error('Unknown native profile');
   const profile = profiles[name];
@@ -114,6 +125,7 @@ function prepareWidget(sourcePath, sourceRoot) {
 }
 module.exports = {
   profiles,
+  relayPort,
   profileInfo,
   widgetCode,
   installExtraProfiles,

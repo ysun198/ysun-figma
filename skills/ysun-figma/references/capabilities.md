@@ -1,6 +1,6 @@
 # Capability inventory and acceptance evidence
 
-The local API inventory was checked on 2026-11-18 against Plugin API Update 142, Widget API, REST OpenAPI 0.47.0 and the separate SCIM/Discovery/Embed documentation. The original editor and hosted-service acceptance was recorded on 2026-11-06. A callable declaration, a passing transport test and a successful live feature are different evidence. Do not claim that every API method has been executed from a type count.
+Use the packaged API source records for pinned declarations. The live observations below come from earlier QA sessions in November 2026. Verify the current editor, account and permissions for this task. A declaration or historical success alone cannot establish live support today.
 
 | Surface             | Implemented route                                                                                                                                  | Live acceptance and boundaries                                                                                                                                                                                                                                                                                                                         |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -17,13 +17,7 @@ The local API inventory was checked on 2026-11-18 against Plugin API Update 142,
 
 ## Credentials and paid services
 
-Ordinary onboarding connects the local canvas. Supported cloud authoring reuses the host's official Figma connection; it needs no project-operated OAuth backend or second app registration. On 2026-11-06, the actual official `whoami` call succeeded and matched the local REST account. This verifies the current official connection, not every user's first login or every hosted feature. Direct REST, SCIM/Discovery and Embed remain optional and retain their separate credential/app requirements.
-
-The current account is Starter with a View seat. A local 90-day PAT with the available scopes has been created and its real user identity verified. Credentials remain in private local storage. The personal connection is preserved when configuring separate organization/SCIM profiles. A declared organization identity is not labelled a verified user identity, and org-only OAuth does not incorrectly require `getMe`.
-
-Observed server results include an explicit Professional requirement for Webhook creation, a Dev/Full seat plus Organization/Enterprise requirement for hosted Code Connect, unavailable variable/library-analytics scopes, and HTTP 404/per-resource errors for Dev Resources on the QA file. Do not infer successful writes from HTTP 200 when the body has errors, mislabel 404 as a proven plan restriction, or replay a partially applied resource request.
-
-Implementing these clients cannot grant a paid plan, a missing organizational role or an OAuth scope. Keep the actual required connection/permission visible; no fabricated success, account upgrade, billing action, invitation or user provisioning follows from an API audit.
+Ordinary onboarding connects the local canvas. Supported cloud authoring can reuse the host's official Figma connection. For direct REST, inspect `figma_rest(action="auth_status")` for the selected credential profile. Verify actual scopes, seat, resource permissions and plan restrictions for the intended service. Do not infer these from another installation or past QA. Keep billing, invitations and account changes within the user's authorization.
 
 ## Ordinary zero-GUI path
 

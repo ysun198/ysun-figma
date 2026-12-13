@@ -1,8 +1,4 @@
-const {
-  parseFigmaUrl,
-  matchingClients,
-  resolveTarget,
-} = require('./targets.cjs');
+const { parseFigmaUrl, pinnedTarget } = require('./targets.cjs');
 const { DESKTOP_SETUP_TIMEOUT_MS } = require('./desktop-app.cjs');
 const { submitOperation } = require('./bridge-client.cjs');
 
@@ -16,7 +12,7 @@ async function connectDesktop(input, request) {
     operationId: input.operationId,
     restart: input.restart,
   };
-  const route = '/v1/desktop/connect';
+  const route = '/v1/desktop/' + input.action;
   const result =
     input.profile === 'widget'
       ? await submitOperation(request, route, body, DESKTOP_SETUP_TIMEOUT_MS)
@@ -33,17 +29,28 @@ async function connectDesktop(input, request) {
   return result;
 }
 
-async function connectAndDescribe(input, request, describe) {
-  const result = await connectDesktop(input, request);
-  try {
-    return { ...result, ...(await describe()) };
-  } catch (error) {
-    if (result.job) {
-      error.phase = 'delivery';
-      error.receipt = result;
-    }
-    throw error;
-  }
+// The editor URL can still show another selection. Carry only the node the
+// caller requested, separately from the reusable file + instance constraints.
+function describeConnection(input, result) {
+  const { clientId } = result;
+  const { fileKey, nodeId } = input;
+  const instanceId = result.targeting?.instanceId || result.native?.instanceId;
+  const target = pinnedTarget({ clientId, fileKey, instanceId }, nodeId);
+  return {
+    ...result,
+    ...(target ? { target } : {}),
+    ...(input.action === 'open'
+      ? {
+          file: result.files[0] || {
+            fileKey,
+            url:
+              input.figmaUrl ||
+              input.verifiedUrl ||
+              'https://www.figma.com/design/' + fileKey,
+          },
+        }
+      : {}),
+  };
 }
 
 function fileRequest(input) {
@@ -71,57 +78,14 @@ function fileRequest(input) {
       parseFigmaUrl(input.verifiedUrl).fileKey !== link.fileKey)
   )
     throw new Error('Conflicting Figma file keys');
-  return { ...input, fileKey: input.fileKey || link.fileKey };
+  return {
+    ...input,
+    fileKey: input.fileKey || link.fileKey,
+    ...(input.figmaUrl && link.nodeId ? { nodeId: link.nodeId } : {}),
+  };
 }
 
-async function openFile(
-  input,
-  { request, launchDesktop, directory, connection },
-) {
-  const { fileKey } = input;
-  if (!fileKey)
-    throw new Error('Provide a Figma URL or fileKey to open a file.');
-  const state = connection?.status || (await request('/v1/status?summary=1'));
-  const target = {
-    fileKey,
-    profile: input.profile || 'default',
-    ...(input.clientId ? { clientId: input.clientId } : {}),
-  };
-  const describe = async () => {
-    const result = await directory();
-    return {
-      ...result,
-      file: result.files[0] || {
-        fileKey,
-        url:
-          input.figmaUrl ||
-          input.verifiedUrl ||
-          'https://www.figma.com/design/' + fileKey,
-      },
-    };
-  };
-  if (input.clientId || matchingClients(target, state.clients).length) {
-    const selected = resolveTarget(target, state.clients);
-    const client = state.clients.find(
-      (client) => client.id === selected.clientId,
-    );
-    if (
-      !client.needsPluginUpdate &&
-      !input.restart &&
-      !input.targetId &&
-      !input.widgetNodeId
-    )
-      return {
-        state: 'connected',
-        clientId: selected.clientId,
-        targeting: selected.targeting,
-        ...(await describe()),
-      };
-  } else await launchDesktop(fileKey);
-  return connectAndDescribe(input, request, describe);
-}
-
-async function callFile(input, { request, launchDesktop, connection }) {
+async function callFile(input, { request, launchDesktop }) {
   if (input.action === 'launch') return launchDesktop(input.fileKey);
   const directory = () =>
     request(
@@ -138,10 +102,24 @@ async function callFile(input, { request, launchDesktop, connection }) {
         })),
         ...(await directory()),
       };
-    case 'connect':
+    case 'open':
+    case 'connect': {
       if (!input.fileKey)
-        throw new Error('fileKey is required for direct native connection');
-      return connectAndDescribe(input, request, directory);
+        throw new Error('Provide a Figma URL or fileKey to open a file.');
+      const result = await connectDesktop(input, request);
+      try {
+        return describeConnection(
+          input,
+          result.files ? result : { ...result, ...(await directory()) },
+        );
+      } catch (error) {
+        if (result.job) {
+          error.phase = 'delivery';
+          error.receipt = result;
+        }
+        throw error;
+      }
+    }
     case 'status':
       return {
         ...(await directory()),
@@ -169,7 +147,7 @@ async function callFile(input, { request, launchDesktop, connection }) {
       });
       return request('/v1/files');
     default:
-      return openFile(input, { request, launchDesktop, directory, connection });
+      throw new Error('Unknown Figma file action');
   }
 }
 

@@ -158,10 +158,28 @@ function workflowReference(workflow) {
       }
     : {};
 }
-function readAPIReference({ query, topic, workflow, limit = 5 } = {}) {
+function taskGuidance(features, resolvedSymbols, matches, topics) {
+  if (resolvedSymbols.length)
+    return {
+      next:
+        'Read figma_api(topic="' + features[0].topic + '") for this workflow.',
+    };
+  if (features.length || matches.length) return {};
+  return {
+    topics,
+    next: 'Translate the task into the returned native concepts, read the relevant topic or workflow, then query its exact API symbols. A literal miss cannot establish missing support.',
+  };
+}
+function readAPIReference(
+  { query, topic, workflow, limit = 5 } = {},
+  exactTool,
+) {
   if (topic && (query || workflow))
     throw new Error('Choose an API query/workflow or a topic');
   const selected = workflowReference(workflow);
+  // A tool name requests its contract. Ranking task keywords here can route
+  // common tools like figma_run to an unrelated example in the index.
+  if (exactTool) return { reference, ...selected, query, tool: exactTool };
   const availableTopics = Object.entries(topics)
     .filter(([, value]) => !workflow || value[2].includes(workflow))
     .map(([id, [file, description]]) => ({
@@ -243,12 +261,7 @@ function readAPIReference({ query, topic, workflow, limit = 5 } = {}) {
     excerpts,
     truncated:
       excerpts.some((e) => e.truncated) || matches.some((m) => !used.has(m.i)),
-    ...(!features.length && !matches.length
-      ? {
-          topics: availableTopics,
-          next: 'No literal match is not an unsupported-feature result. Translate the task into the returned native concepts, read the relevant topic/workflow, then query its exact API symbols; do not ask the user to name a Figma feature.',
-        }
-      : {}),
+    ...taskGuidance(features, resolvedSymbols, matches, availableTopics),
     runtimeAvailability:
       'Not probed. Use figma_capabilities and the real operation before assuming availability.',
   };

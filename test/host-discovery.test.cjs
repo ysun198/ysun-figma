@@ -185,4 +185,25 @@ test('the packaged runtime generation includes iframe bytes and is independent o
   fs.mkdirSync(path.join(root, 'skills'));
   fs.writeFileSync(path.join(root, 'skills/example.md'), 'edited help');
   assert.equal(generation(), after);
+  const manifest = require(path.join(root, 'manifest.json'));
+  const setDomains = (...domains) => {
+    manifest.networkAccess.allowedDomains = domains;
+    fs.writeFileSync(
+      path.join(root, 'manifest.json'),
+      JSON.stringify(manifest),
+    );
+  };
+  setDomains('http://localhost:38571');
+  assert.notEqual(generation(), after);
+  assert.match(generatedFiles(root)['ui.html'], /'http:\/\/localhost:38571'/);
+  const { relayPort } = require('../src/host/native-profiles.cjs');
+  assert.equal(relayPort(manifest), 38571);
+  for (const domains of [
+    ['https://example.org:80'],
+    ['http://localhost:70000'],
+    ['http://localhost:38491', 'http://localhost:38492'],
+  ]) {
+    setDomains(...domains);
+    assert.throws(() => relayPort(manifest), /single localhost/);
+  }
 });

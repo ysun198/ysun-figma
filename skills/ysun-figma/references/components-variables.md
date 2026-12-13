@@ -41,6 +41,21 @@ Bindings on nodes use `setBoundVariable`. Paint/effect/layout-grid binding helpe
 
 Set scopes for intended picker visibility. Scopes control discoverability rather than access permission. Set code syntax only for the requested platform naming; do not manufacture a naming system when source conventions exist.
 
+## Color and opacity
+
+A COLOR variable controls RGB and alpha. An opaque variable can replace a paint's initial `opacity` with 1. For a translucent decoration, apply the extra fade to its own leaf. This example takes a new, dedicated divider and a live color variable.
+
+```js
+const {r,g,b,a=1} = ink.resolveForConsumer(divider).value;
+const paint = {type:'SOLID', color:{r,g,b}, opacity:a};
+divider.fills = [figma.variables.setBoundVariableForPaint(paint,'color',ink)];
+divider.opacity = 0.24;
+return {binding:divider.fills[0].boundVariables?.color?.id,
+  paintAlpha:divider.fills[0].opacity, layerOpacity:divider.opacity};
+```
+
+Layer opacity multiplies the bound alpha and also affects strokes, effects and children. For a translucent background behind opaque text, use a separate background layer or a variable with the desired alpha. Preserve existing paint arrays on edits. Check a render against the actual backdrop.
+
 ## Shared styles
 
 Paint, text, effect, grid and custom animation styles are separate native types. Read current style IDs before replacing them with literals. Create/update the requested style, then apply it with the appropriate async node setter. Load the exact fonts before text-style changes.

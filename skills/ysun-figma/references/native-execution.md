@@ -1,7 +1,37 @@
 # Native execution
 
-For a page overview, `figma_inspect` returns up to 100 pages, selected nodes and root layers per list. Use the returned `page.id` and `nextOffset` as `pageId` and `offset` to continue. `counts` gives the actual size of each list. Read a specific `nodeId` for its full lightweight identity when a summary name is marked `nameTruncated`. Search traverses wide layer trees with a compact revision-bound cursor; pass it with the original query.
+For a new nested frame or a partial creation receipt, use [compose and resumeFrom](../../ysun-figma-create-design/SKILL.md).
 
+For known final values on a single linked Design layer, start with [figma_edit](concurrency.md). It accepts the original node URL and desired fields directly. Use the script workflow below for custom computations, more complex dependencies or multiple nodes.
+
+Use the `target` returned by `figma_file(action="open", figmaUrl=...)`. A link node becomes the query node, search/snapshot root or `bridge.root` according to the operation. To inspect a different reviewed child, retain the file identity with `const {nodeId, ...fileTarget} = target` in the caller, then pass `target: fileTarget` and the explicit child `nodeId`. Use the file-only target for `figma_variables` and file-wide searches. Legacy callers can use flat `clientId`, `fileKey` or `figmaUrl` instead of `target`. Scripts including `readOnly` scripts, imports and navigation require an explicit file. Use `figma_status` or `figma_inspect` for discovery.
+
+`bridge.root` is the resolved native node. Check its type, parent and expected context. `bridge.autoLayout()` uses it as the default parent. For raw creation explicitly call `bridge.root.appendChild(node)` when that root is the intended container. Do not use the current page or selection to recover a lost target.
+
+For related plain text fields, select the intended parent first. Check the instance, component and other dependencies that matter to this edit. The helper resolves exactly one direct TEXT child per name, loads the shared fonts, rechecks every field and its ancestry before writing, then reads back actual values.
+
+```js
+const info = bridge.child(bridge.root, 'FRAME', 'Details');
+const result = await bridge.setText([
+  { parent: info, name: 'City', from: 'Oslo', to: 'Rome' },
+  { parent: info, name: 'Country', from: 'Norway', to: 'Italy' },
+]);
+if (!result.applied) return result.conflict;
+return result.values;
+```
+
+A missing or ambiguous role throws. A stale field returns `applied:false` without editing the group. A setter failure can leave partial changes. Use instance properties for exposed labels, range edits for mixed text and explicit bindings for variables.
+
+When the brief gives a page name, search the document’s page list before reading any layers. For example, locate a title on the Programme page with these two calls. Add the same file-only `target` to each. Choose a unique matching page and use its returned ID in the second call. Follow cursors if necessary. Check the parent when multiple titles match.
+
+```json
+[
+  { "scope": "file", "types": ["PAGE"], "query": "Programme" },
+  { "pageId": "PAGE_ID", "types": ["TEXT"], "query": "Title" }
+]
+```
+
+For a page overview, `figma_inspect` returns up to 100 pages, selected nodes and root layers per list. Use the returned `page.id` and `nextOffset` as `pageId` and `offset` to continue. `counts` gives the actual size of each list. Read a specific `nodeId` for its full lightweight identity when a summary name is marked `nameTruncated`. Search traverses wide layer trees with a compact revision-bound cursor; pass it with the original query.
 
 The single API reference is the pinned MIT-licensed [Figma Plugin API types](plugin-api.d.ts); [API-SOURCE.json](API-SOURCE.json) identifies its upstream commit and hash. Search for the relevant interface/method instead of reading the entire type file. A declaration describes the API, not an entitlement: `figma_capabilities` and the actual call determine this account/editor's availability.
 
@@ -11,7 +41,7 @@ The single API reference is the pinned MIT-licensed [Figma Plugin API types](plu
 
 Successful native calls return a compact `job` with ID, status, target and result: the returned value, nonempty logs/exports and any log truncation. `figma_job` retains the full original receipt, including hashes, options and timings; failures also retain their full receipt. Use it when diagnosing execution rather than printing full receipts for routine work.
 
-Supply one stable `operationId` per intended edit/import. A repeated ID with the same resolved file/instance, script, parameters and assets reads its original receipt; a changed payload with that ID is rejected. For a queued/running job, use `figma_job` with that ID. After `outcome_unknown`, read the actual affected nodes and original receipt before `figma_reconcile`; choose applied, partially_applied or not_applied based on persisted nodes. Do not use a new ID to guess-retry. Execution is sequential per file across native connections; choose operation/Undo boundaries appropriate to the dependencies and recovery cost. A thrown script may have partially changed the file and is never advertised as rolled back.
+For a read-only script, pass `readOnly: true` and use the returned `job.id`. For each write script, asset import or navigation, supply a new UUID as the stable `operationId`. The operation ledger is shared across conversations. A repeated ID with the same resolved file/instance, script, parameters and assets reads its original receipt; a changed payload with that ID is rejected. For a queued/running job, use `figma_job` with that ID. For an interrupted composition, use `resumeFrom` on the corrected tree to verify and acknowledge the original in one call. For other uncertain writes inspect actual nodes before `figma_reconcile`. Choose applied, partially_applied or not_applied based on the observed state. Do not use a new ID to guess-retry. Execution is sequential per file across native connections; choose operation/Undo boundaries appropriate to the dependencies and recovery cost. A thrown script may have partially changed the file and is never advertised as rolled back.
 
 For existing-content edits and parallel tasks, read [write boundaries](concurrency.md). Prefer one coherent native read/compute/write; use `figma_snapshot` → `figma_run(ifUnchanged=[job.id])` for a decision spanning tool calls. Pin the workspace root in either path.
 
@@ -20,9 +50,11 @@ For existing-content edits and parallel tasks, read [write boundaries](concurren
 | Helper                                                      | Behavior                                                                                                                                                                                                              |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bridge.set(node, properties)`                              | Set `layoutMode`, resize for width/height, then assign remaining properties. Native getters/setters still enforce their rules.                                                                                        |
-| `bridge.autoLayout("VERTICAL" or "HORIZONTAL", properties)` | Create a frame with automatic axes; explicit properties may override them.                                                                                                                                            |
+| `bridge.child(parent, type, name)` | One direct native child matching the type and exact layer name. |
+| `bridge.autoLayout(direction, props, parent)` | Vertical by default, both axes AUTO. The parent defaults to `bridge.root`. |
+| `await bridge.updateReaction(node, trigger, edit)` | Transform one exact trigger's actions synchronously and return the stored reaction. See [prototype](../../ysun-figma-prototype/SKILL.md). |
 | `await bridge.loadFonts(textNode)`                          | Load actual native `getRangeAllFontNames` values, including mixed glyph runs and font axes. Also accepts a native text sublayer or its owning sticky/shape/connector.                                                 |
-| `await bridge.screenshot(node, {maxDimension:1600})`        | Native bounded PNG export. `figma_run`/`figma_job` attach small preview images.                                                                                                                                       |
+| `await bridge.screenshot(node, {maxDimension:1600})`        | Returns `exportName`. Repeated previews get distinct names in the same job. `figma_run`/`figma_job` attach small preview images.                                                                                      |
 | `bridge.assetText("icon.svg")`                              | Decode a transferred UTF-8 text asset, up to 1 MiB.                                                                                                                                                                   |
 | `bridge.exportFile(name, Uint8Array, mimeType)`             | Export exact bytes; unique filename of 1–120 Unicode letters/numbers, spaces, dots, underscores or hyphens, starting with a letter/number, 32 MiB total per job. Save with `figma_export`, which refuses overwriting. |
 
@@ -30,7 +62,7 @@ For existing-content edits and parallel tasks, read [write boundaries](concurren
 
 `bridge.assets` holds transferred bytes. Pass returned node/variable/collection IDs from the actual receipt into the next operation's `args`. `bridge.documentId` and `documentRevision` support expiring query cursors. Structured results cap at 4 MiB; inspect narrower subtrees rather than returning the whole account file. `logLimits` discloses dropped entries and truncated messages; absence from a truncated log is not proof that an action never occurred.
 
-`figma_upload_assets` returns one `assets` entry per asset with assetName, nodeId, type and actual width/height. SVG and raster imports use their intrinsic size unless requested otherwise: both width/height set exact native bounds, while only one preserves the intrinsic aspect ratio. Supplying both can stretch a non-square asset; use one dimension when uniform scaling is intended. Raster image-fill replacement preserves geometry, other paints and the existing image mode/crop, so omit x/y/width/height. Choose `fillIndex` when multiple paints are ambiguous, or `replaceAllFills` when replacing them all is intended; `scaleMode` and import `spacing` can be chosen explicitly. Import logs record each node ID before subsequent setters, including when a later native operation rejects. SVG exports follow native defaults/configured export settings unless `svgOutlineText` or `svgIdAttribute` is explicitly supplied.
+Supply `parentId` for insertion or `nodeId` for image replacement, matching any linked node. `figma_upload_assets` returns one `assets` entry per asset with assetName, nodeId, type and actual width/height. SVG and raster imports use their intrinsic size unless requested otherwise: both width/height set exact native bounds, while only one preserves the intrinsic aspect ratio. Supplying both can stretch a non-square asset; use one dimension when uniform scaling is intended. Raster image-fill replacement preserves geometry, other paints and the existing image mode/crop, so omit x/y/width/height. Choose `fillIndex` when multiple paints are ambiguous, or `replaceAllFills` when replacing them all is intended; `scaleMode` and import `spacing` can be chosen explicitly. Import logs record each node ID before subsequent setters, including when a later native operation rejects. SVG exports follow native defaults/configured export settings unless `svgOutlineText` or `svgIdAttribute` is explicitly supplied.
 
 ## Query evidence
 
@@ -52,7 +84,10 @@ PNG export metadata reports actual pixel dimensions and `fullyTransparent`; empt
 - Append to the final parent before positioning. Set parent layout first. Resize fixed dimensions before setting HUG/FILL; FILL requires an auto-layout parent. `bridge.set` does not supply a missing parent.
 - Paints and effects are immutable value arrays: clone, bind/change and reassign. Use actual variables/modes; never silently create a second token source.
 - An instance's main component may be a variant. Read `componentPropertyDefinitions` on its parent `COMPONENT_SET`; local context returns `component.propertyOwner`. Property names include their native IDs; use returned names rather than guessing.
-- `getNodeByIdAsync`, `getStyleByIdAsync` and variable async methods are required by dynamic-page access. Explicit page reads/searches load pages without activating them.
+- Use `await bridge.resolve([{kind:"node",id}, ...])` with `node`, `style`, `variable` or `collection`. It returns live objects in input order. Pass related IDs together. Snapshots, checks and lookups can match several descendants inside one live instance. Use the complete IDs Figma returns. Check for missing values before writing. Each call reads the required local resource lists afresh. Individual lookups for unmatched IDs can require network access. Explicit page reads/searches load pages without activating them.
+- Set `figma.skipInvisibleInstanceChildren` only inside the script that needs it. Each job starts with the native editor default. If a hidden instance child is missing, check the master and instance children before assuming deletion.
+- Use a separate `outputDirectory` per file and revision. For a script calling `bridge.exportFile` or `bridge.screenshot`, pass `outputDirectory` to `figma_run` to save completed exports directly. If the job is pending, wait for completion with `figma_job`. Use `figma_export` with the original ID for later delivery or a new directory.
+- For PNG/JPG delivery set `scale` explicitly, including `1` for full size. A supplied `maxDimension` can reduce it. Without a scale, single exports and previews default to a 1600 px limit. Batch downloads respect configured exports unless format or scale overrides them, with a 4096 px fallback. Check the delivered PNG dimensions and any transparency warning.
 - Use `figma_navigate` for an actual page/selection/viewport change without GUI clicks. `figma_export_node(format="JSON_REST_V1")` exports REST-shaped native data through the usual verified-file delivery; it is not a .fig file or a guaranteed round-trip backup.
 - These async methods can need Figma's cloud connection, even while the local bridge is online. A rejected lookup is not a null/not-found result. For a check restricted to the already loaded page, use its actual node collection; this cannot establish absence across unloaded pages. Log the node/page ID before a consequential async step so a later cloud failure can be located in the original receipt.
 - Native fileKey may be absent. Connection/document IDs and titles are insufficient proof of a cloud file; verify its actual URL before `figma_file(action="bind")`.

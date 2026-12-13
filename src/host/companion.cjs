@@ -17,9 +17,13 @@ async function running() {
   }
   let state;
   try {
-    state = await bridgeRequest(connection, '/v1/status?summary=1', {
-      timeoutMs: 1500,
-    });
+    state = await bridgeRequest(
+      connection,
+      '/v1/status?summary=1&clientsOnly=1',
+      {
+        timeoutMs: 1500,
+      },
+    );
   } catch (error) {
     if (error.statusCode) throw error;
     return null;
@@ -89,7 +93,7 @@ async function launchCompanion() {
   }
   if (child.exitCode === null) child.kill('SIGTERM');
   throw new Error(
-    'The companion could not start. Port 38491 may be occupied; inspect the private companion.log. Existing credentials were preserved.',
+    `The companion could not start. Port ${require('./native-profiles.cjs').relayPort()} may be occupied; inspect the private companion.log. Existing credentials were preserved.`,
   );
 }
 function ensureCompanion() {

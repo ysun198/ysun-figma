@@ -1,3 +1,73 @@
+// Some Desktop builds consult the network for virtual instance descendants.
+// Treat the outer instance prefix only as a lookup hint. Accept an exact ID
+// from its live subtree, otherwise ask Figma for the original ID.
+async function nodeIndex(figma, ids, nativeRead) {
+  const get = (id) =>
+    nativeRead
+      ? nativeRead('getNodeByIdAsync', id, () => figma.getNodeByIdAsync(id))
+      : figma.getNodeByIdAsync(id);
+  const targets = new Map();
+  for (const id of ids) {
+    const owner = /^I(\d+:\d+);/.exec(id)?.[1] || id;
+    if (!targets.has(owner)) targets.set(owner, new Set());
+    if (owner !== id) targets.get(owner).add(id);
+  }
+  const nodes = new Map();
+  await Promise.all(
+    Array.from(targets, async ([id, children]) => {
+      const node = await get(id);
+      nodes.set(id, node);
+      if (!children.size) return;
+      if (node?.type === 'INSTANCE')
+        for (const match of node.findAll((n) => children.has(n.id))) {
+          nodes.set(match.id, match);
+          children.delete(match.id);
+        }
+      await Promise.all(
+        Array.from(children, async (child) =>
+          nodes.set(child, await get(child)),
+        ),
+      );
+    }),
+  );
+  return nodes;
+}
+
+// Build only the requested kinds for this call. Individual ID lookups may
+// wait for the network even when the resource belongs to this document.
+async function localIndex(figma, kind, { nativeRead, issues } = {}) {
+  const owner = kind === 'style' ? figma : figma.variables;
+  const methods = {
+    style: [
+      'getLocalPaintStylesAsync',
+      'getLocalTextStylesAsync',
+      'getLocalEffectStylesAsync',
+      'getLocalGridStylesAsync',
+    ],
+    variable: ['getLocalVariablesAsync'],
+    collection: ['getLocalVariableCollectionsAsync'],
+  };
+  const values = new Map();
+  for (const method of methods[kind]) {
+    if (typeof owner[method] !== 'function') continue;
+    try {
+      const list = () => owner[method]();
+      const items = await (nativeRead
+        ? nativeRead(method, figma.root.id, list)
+        : list());
+      for (const item of items) values.set(item.id, item);
+    } catch (error) {
+      if (!issues) throw error;
+      issues.push({
+        field: kind === 'style' ? 'localStyleIndex' : 'localReferences',
+        method,
+        error: String(error.message || error).slice(0, 200),
+      });
+    }
+  }
+  return values;
+}
+
 function createResourceQueries({
   describe,
   figma,
@@ -6,7 +76,7 @@ function createResourceQueries({
   nativeRead,
   read,
 }) {
-  async function componentInfo(node) {
+  async function componentInfo(node, instanceChildCount) {
     let main = node;
     if (node.type === 'INSTANCE')
       main = await nativeRead(
@@ -17,6 +87,28 @@ function createResourceQueries({
       );
     if (!main || !['COMPONENT', 'COMPONENT_SET'].includes(main.type))
       return null;
+    // Context already resolved the main. Compare direct counts only. Contents
+    // of nested slots and overrides belong to the instance, never synthesize them.
+    if (node.type === 'INSTANCE' && instanceChildCount !== undefined) {
+      try {
+        const mainChildCount = main.children.length;
+        if (instanceChildCount !== mainChildCount)
+          issues.push({
+            nodeId: node.id,
+            field: 'children',
+            reason:
+              'Instance and main component have different direct child counts. Verify the instance before editing its children.',
+            instanceChildCount,
+            mainChildCount,
+          });
+      } catch (error) {
+        issues.push({
+          nodeId: main.id,
+          field: 'children',
+          error: String(error.message || error).slice(0, 200),
+        });
+      }
+    }
     const owner = main.parent?.type === 'COMPONENT_SET' ? main.parent : main;
     return {
       ...describe(main),
@@ -35,56 +127,6 @@ function createResourceQueries({
     else for (const child of Object.values(value)) aliases(child, ids);
   }
 
-  async function indexStyles(styleIds) {
-    const localStyles = new Map();
-    if (!styleIds.size) return localStyles;
-    for (const method of [
-      'getLocalPaintStylesAsync',
-      'getLocalTextStylesAsync',
-      'getLocalEffectStylesAsync',
-      'getLocalGridStylesAsync',
-    ]) {
-      if (typeof figma[method] !== 'function') continue;
-      try {
-        for (const style of await nativeRead(method, figma.root.id, () =>
-          figma[method](),
-        ))
-          if (styleIds.has(style.id)) localStyles.set(style.id, style);
-      } catch (error) {
-        issues.push({
-          field: 'localStyleIndex',
-          method,
-          error: String(error.message || error).slice(0, 200),
-        });
-      }
-    }
-
-    return localStyles;
-  }
-  async function indexVariables(needed) {
-    const localVariables = new Map(),
-      localCollections = new Map();
-    if (needed)
-      for (const [method, index] of [
-        ['getLocalVariablesAsync', localVariables],
-        ['getLocalVariableCollectionsAsync', localCollections],
-      ]) {
-        try {
-          for (const value of await nativeRead(method, figma.root.id, () =>
-            figma.variables[method](),
-          ))
-            index.set(value.id, value);
-        } catch (error) {
-          issues.push({
-            field: 'localReferences',
-            method,
-            error: String(error.message || error).slice(0, 200),
-          });
-        }
-      }
-
-    return { localVariables, localCollections };
-  }
   async function references(variableIds, styleIds) {
     const variables = [],
       collections = [],
@@ -92,7 +134,9 @@ function createResourceQueries({
       seen = new Set();
     if (styleIds.size > 200)
       issues.push({ field: 'styles', reason: 'reference limit reached' });
-    const localStyles = await indexStyles(styleIds);
+    const localStyles =
+      styleIds.size &&
+      (await localIndex(figma, 'style', { nativeRead, issues }));
     for (const id of [...styleIds].slice(0, 200)) {
       try {
         const style =
@@ -134,9 +178,15 @@ function createResourceQueries({
         });
       }
     }
-    const { localVariables, localCollections } = await indexVariables(
-      variableIds.size,
-    );
+    if (!variableIds.size) return { variables, collections, styles };
+    const localVariables = await localIndex(figma, 'variable', {
+      nativeRead,
+      issues,
+    });
+    const localCollections = await localIndex(figma, 'collection', {
+      nativeRead,
+      issues,
+    });
     let attempted = 0;
     for (const id of variableIds) {
       if (attempted++ >= 200) {
@@ -260,4 +310,4 @@ function createResourceQueries({
   }
   return { componentInfo, aliases, references, variables };
 }
-module.exports = { createResourceQueries };
+module.exports = { createResourceQueries, localIndex, nodeIndex };

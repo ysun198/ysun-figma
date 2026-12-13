@@ -26,7 +26,8 @@ const { interruptedPublication } = require('./helpers/activation.cjs');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'figma-update-'));
   const oldState = process.env.FIGMA_PLUGIN_STATE_DIR;
-  process.env.FIGMA_PLUGIN_STATE_DIR = path.join(root, 'state');
+  const state = path.join(root, 'state');
+  process.env.FIGMA_PLUGIN_STATE_DIR = state;
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
   const pkg = {
     name: 'figma-plugin-local',
@@ -87,7 +88,7 @@ function fixture(t) {
     else process.env.FIGMA_PLUGIN_STATE_DIR = oldState;
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { root, pkg, source, release, privateKey };
+  return { root, state, pkg, source, release, privateKey };
 }
 test('live update status separates the running installation from the last checked version without changing scheduling state', (t) => {
   fixture(t);
@@ -118,7 +119,7 @@ test('published signed release updates code, native entrypoints and skills witho
   const f = fixture(t);
   await prepareManagedCompanion(f.source('1.0.0'));
   const previous = currentPath();
-  const state = process.env.FIGMA_PLUGIN_STATE_DIR;
+  const { state } = f;
   const { seedLedger, readLedger } = require('./helpers/ledger.cjs');
   const ledger = path.join(state, 'operations.sqlite');
   seedLedger(ledger, [
@@ -750,7 +751,7 @@ test('ZIP inspection rejects traversal and symlinks before extraction', (t) => {
 test('an interrupted activation restores the last working package without modifying the external runtime', async (t) => {
   const f = fixture(t);
   await prepareManagedCompanion(f.source('1.0.0'));
-  const state = process.env.FIGMA_PLUGIN_STATE_DIR;
+  const { state } = f;
   const staging = interruptedPublication(state, '1.1.0');
   const runtime = path.join(state, 'node/bin/node');
   fs.mkdirSync(path.dirname(runtime), { recursive: true });

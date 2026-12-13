@@ -86,7 +86,7 @@ function serve(input = process.stdin, output = process.stdout) {
         version: api.version,
       },
       instructions:
-        'Open a Figma link with figma_file(action="open", figmaUrl=...). Reuse its exact clientId for native reads and edits. Discover operations offline with figma_api(query=...) or figma_api(workflow=...). Prefer one native read/compute/write. For a decision based on earlier reads, pass figma_snapshot receipt IDs in ifUnchanged. Use one stable operationId per edit and check figma_job after interruption. Use figma_export for original files.',
+        'For an absolute change on one linked Design layer call figma_edit(figmaUrl, set, expect?) directly. Include old values the decision depends on in expect. For other tasks use figma_file(action="open", figmaUrl=...) and pass its target to native tools. Discover workflows with figma_api(query=...). For custom scripts use figma_run with a fresh operationId, bridge.root and figma_snapshot IDs in ifUnchanged for prior observations. Check figma_job after interruptions. Use figma_export for original files.',
     };
   }
   async function toolResult(api, params, signal) {

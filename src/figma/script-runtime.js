@@ -1,6 +1,6 @@
 // Trusted local scripts run in Figma's native plugin sandbox, with its full API.
 // This is not a security sandbox inside the plugin or a transaction emulator.
-/* exported executeScript */
+/* exported executeScript, nativeFonts, loadNativeFonts */
 const MAX_SCRIPT_RESULT_BYTES = 4 * 1024 * 1024;
 const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
 function encodeScriptValue(value) {
@@ -58,6 +58,66 @@ async function checkedScriptRoot(observations, options) {
   }
   return checked.root;
 }
+function nativeFonts(input) {
+  const target = input?.text || input;
+  let fonts;
+  if (Array.isArray(target)) fonts = target;
+  else if (typeof target?.family === 'string') fonts = [target];
+  else if (target && typeof target.getRangeAllFontNames === 'function')
+    fonts = target.characters.length
+      ? target.getRangeAllFontNames(0, target.characters.length)
+      : target.fontName === figma.mixed
+        ? []
+        : [target.fontName];
+  else
+    throw new Error(
+      'Choose native text, a text sublayer, a FontNameInput or a font list',
+    );
+  if (
+    fonts.some(
+      (font) =>
+        !font ||
+        typeof font.family !== 'string' ||
+        typeof font.style !== 'string',
+    )
+  )
+    throw new Error('Each font requires its actual family and style');
+  return [
+    ...new Map(fonts.map((font) => [JSON.stringify(font), font])).values(),
+  ];
+}
+async function loadNativeFonts(input) {
+  for (const font of nativeFonts(input)) await figma.loadFontAsync(font);
+}
+
+// Desktop exposes whole reaction arrays, not persistent interaction IDs.
+// Identify a single trigger by value and change only its ordered actions.
+async function updateReaction(node, trigger, edit, equal) {
+  if (!trigger?.type || typeof edit !== 'function')
+    throw new Error(
+      'Expected a native trigger and a synchronous action transform',
+    );
+  const current = node.reactions;
+  const matches = current.filter((r) => equal(r.trigger, trigger));
+  if (matches.length > 1) throw new Error('Ambiguous trigger on ' + node.id);
+  const previous = matches[0];
+  const before =
+    previous?.actions ?? (previous?.action ? [previous.action] : []);
+  const actions = edit(JSON.parse(JSON.stringify(before)));
+  if (!Array.isArray(actions) || !actions.length)
+    throw new Error('Return a nonempty array of actions synchronously');
+  if (!equal(before, actions)) {
+    const next = [...current],
+      index = previous ? current.indexOf(previous) : next.length;
+    next[index] = { trigger, actions };
+    await node.setReactionsAsync(next);
+  }
+  const actual = node.reactions.filter((r) => equal(r.trigger, trigger));
+  if (actual.length !== 1)
+    throw new Error('Could not verify trigger on ' + node.id);
+  return actual[0];
+}
+
 async function executeScript(source, args = {}, assets = {}, options = {}) {
   if (typeof source !== 'string' || !source.trim())
     throw new Error('script source is required');
@@ -79,9 +139,26 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
   };
   let exportBytes = 0;
   const observations = nativeObservation(figma);
+  let resumedFrom;
   const bridge = {
     root: null,
     observe: (input) => observations.snapshot(input),
+    resolve: observations.resolve,
+    child: uniqueChild,
+    compose(spec) {
+      if (options.readOnly) throw Error('Composition requires a write');
+      return composeFrame(
+        bridge,
+        spec,
+        options.observations?.find((s) => s.composition)?.resources,
+        () => {
+          resumedFrom = options.resumeFrom;
+        },
+      );
+    },
+    setText: setTextFields,
+    updateReaction: (node, trigger, edit) =>
+      updateReaction(node, trigger, edit, observations.equal),
     assets,
     operationId: options.operationId || null,
     documentId: options.documentId || null,
@@ -94,7 +171,12 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
         !input.parentId
       )
         input = { ...input, parentId: bridge.root.id };
-      const queries = createDesignQueries(figma, bridge, scriptConsole.log);
+      const queries = createDesignQueries(
+        figma,
+        bridge,
+        scriptConsole.log,
+        exports,
+      );
       if (!Object.hasOwn(queries, name))
         throw new Error('Unknown native query: ' + name);
       return queries[name](input);
@@ -154,13 +236,13 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
       );
       return { route: 'node.fills', nodeId: node.id };
     },
-    autoLayout(direction = 'VERTICAL', properties = {}) {
+    autoLayout(direction = 'VERTICAL', properties = {}, parent = bridge.root) {
       if (!['VERTICAL', 'HORIZONTAL'].includes(direction))
         throw new Error('Choose VERTICAL or HORIZONTAL');
-      if (bridge.root && typeof bridge.root.appendChild !== 'function')
+      if (parent && typeof parent.appendChild !== 'function')
         throw new Error('Workspace root cannot contain children');
       const node = figma.createFrame();
-      if (bridge.root) bridge.root.appendChild(node);
+      if (parent) parent.appendChild(node);
       return bridge.set(node, {
         layoutMode: direction,
         primaryAxisSizingMode: 'AUTO',
@@ -168,35 +250,7 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
         ...properties,
       });
     },
-    async loadFonts(input) {
-      const target = input?.text || input;
-      let fonts;
-      if (Array.isArray(target)) fonts = target;
-      else if (typeof target?.family === 'string') fonts = [target];
-      else if (target && typeof target.getRangeAllFontNames === 'function')
-        fonts = target.characters.length
-          ? target.getRangeAllFontNames(0, target.characters.length)
-          : target.fontName === figma.mixed
-            ? []
-            : [target.fontName];
-      else
-        throw new Error(
-          'Choose native text, a text sublayer, a FontNameInput or a font list',
-        );
-      if (
-        fonts.some(
-          (font) =>
-            !font ||
-            typeof font.family !== 'string' ||
-            typeof font.style !== 'string',
-        )
-      )
-        throw new Error('Each font requires its actual family and style');
-      for (const font of new Map(
-        fonts.map((font) => [JSON.stringify(font), font]),
-      ).values())
-        await figma.loadFontAsync(font);
-    },
+    loadFonts: loadNativeFonts,
     async screenshot(node, { maxDimension = 1600 } = {}) {
       return bridge.query('screenshot', { nodeId: node.id, maxDimension });
     },
@@ -254,10 +308,15 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
   // or treating unchanged root IDs as proof that nested content did not change.
   const scene = () => {
     try {
-      const page = figma.currentPage;
+      let page = bridge.root;
+      while (page && page.type !== 'PAGE') page = page.parent;
+      page ||= figma.currentPage;
       const roots = page.children;
       return {
         pageId: page.id,
+        ...(page.id !== figma.currentPage.id
+          ? { activePageId: figma.currentPage.id }
+          : {}),
         rootCount: roots.length,
         rootIds: roots.slice(0, 100).map((node) => node.id),
         truncated: roots.length > 100,
@@ -266,6 +325,16 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
       return null;
     }
   };
+  const scriptReceipt = () => ({
+    operationId: bridge.operationId,
+    ...(resumedFrom ? { resumedFrom } : {}),
+    editorType: figma.editorType,
+    apiVersion: figma.apiVersion,
+    elapsedMs: Date.now() - startedAt,
+    logs,
+    logLimits,
+    exports,
+  });
   let beforeScene;
   try {
     if (options.observations?.length || options.rootId) {
@@ -274,16 +343,9 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
     if (options.readOnly !== true) beforeScene = scene();
     executionStarted = true;
     const value = await run(figma, bridge, args, scriptConsole);
-    const receipt = {
-      operationId: bridge.operationId,
-      editorType: figma.editorType,
-      apiVersion: figma.apiVersion,
-      elapsedMs: Date.now() - startedAt,
-      value: encodeScriptValue(value),
-      logs,
-      logLimits,
-      exports,
-    };
+    if (options.resumeFrom && !resumedFrom)
+      throw Error('resumeFrom requires the corrected bridge.compose tree');
+    const receipt = { ...scriptReceipt(), value: encodeScriptValue(value) };
     // Count actual UTF-8 bytes without relying on TextEncoder in the native VM.
     if (
       unescape(
@@ -303,23 +365,16 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
   } catch (error) {
     // Native scripts can mutate arbitrary pre-existing nodes. Never claim rollback
     // or automatically undo edits that might include concurrent user work.
+    const uncertain = executionStarted && options.readOnly !== true;
     const failure = new Error(
       'script: ' +
         formatBridgeError(error) +
-        (options.readOnly === true || !executionStarted
-          ? ''
-          : '; execution started, inspect the file before another write'),
+        (uncertain ? '; execution started, check the original receipt' : ''),
     );
-    failure.outcomeUnknown = executionStarted && options.readOnly !== true;
+    failure.outcomeUnknown = uncertain;
     failure.receipt = {
-      operationId: bridge.operationId,
-      editorType: figma.editorType,
-      apiVersion: figma.apiVersion,
-      elapsedMs: Date.now() - startedAt,
-      logs,
-      logLimits,
-      exports,
-      ...(executionStarted && options.readOnly !== true
+      ...scriptReceipt(),
+      ...(uncertain
         ? {
             scene: {
               before: beforeScene,
@@ -331,6 +386,7 @@ async function executeScript(source, args = {}, assets = {}, options = {}) {
       ...(!executionStarted && error.precondition
         ? { precondition: error.precondition }
         : {}),
+      ...(error.composition ? { composition: error.composition } : {}),
       ...(error.queryDiagnostics
         ? { queryDiagnostics: error.queryDiagnostics }
         : {}),

@@ -24,7 +24,7 @@ Use `figma_api(query="需求或 API 名称")` before inventing a workaround. An 
 | `cloud`      | [cloud.md](cloud.md)                                   | Official REST operations, credentials and hosted services      | connect, cloud                                       |
 | `widget`     | [native-profiles.md](native-profiles.md)               | Real Widget lifecycle, state, hooks and local source authoring | create, edit, connect                                |
 | `modes`      | [native-profiles.md](native-profiles.md)               | Dev Mode, codegen, text review and Buzz entrypoints            | inspect, handoff, connect                            |
-
+| `concurrency` | [concurrency.md](concurrency.md) | Multi-session editing, snapshots, conflicts and recovery | edit, conflict, uncertain |
 | `embed` | [embeds.md](embeds.md) | Browser prototype messages, events and packaged adapter | prototype, inspect |
 
 ## Workflows
@@ -35,7 +35,7 @@ Choose by the intended result. Tool lists are a shortlist, not a required sequen
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
 | `inspect`   | Read/search a design without changing it; inspect structure or original assets                                                            | figma_status, figma_inspect, figma_find_nodes, figma_design_context, figma_download_assets                            | [inspect](native-execution.md)                           |
 | `create`    | Build new editable content, a screen, FigJam board or Slides deck                                                                         | figma_status, figma_api, figma_capabilities, figma_run, figma_export_node                                             | [create](../../ysun-figma-create-design/SKILL.md)        |
-| `edit`      | Change existing content or work alongside other tasks; use one coherent native edit, or snapshot dependencies when a decision spans calls | figma_status, figma_inspect, figma_snapshot, figma_run, figma_inspect                                                 | [conditional edits](concurrency.md)                      |
+| `edit`      | Set known values on one linked layer directly, or use a native script for complex edits | figma_edit, figma_file, figma_inspect, figma_snapshot, figma_run, figma_job | [conditional edits](concurrency.md) |
 | `motion`    | Animate properties over time, read tracks or implement an existing animation                                                              | figma_status, figma_motion, figma_api, figma_capabilities, figma_snapshot, figma_run, figma_motion, figma_export_node | [motion](motion.md)                                      |
 | `prototype` | Make a click, hover, navigation, state change or overlay interaction                                                                      | figma_status, figma_design_context, figma_snapshot, figma_run, figma_design_context                                   | [prototype](../../ysun-figma-prototype/SKILL.md)         |
 | `system`    | Create/change variables, modes, shared styles, components or variants                                                                     | figma_status, figma_design_system, figma_components, figma_snapshot, figma_run, figma_design_system                   | [design system](../../ysun-figma-design-system/SKILL.md) |
@@ -57,6 +57,7 @@ The first phrase names the task; semicolons separate search phrases. Symbol list
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | `widget`     | Stateful widgets; Widget 状态; 交互小组件; Widget API; synced state; synced maps; property menu                                                | WidgetAPI, register, useSyncedState, useSyncedMap, usePropertyMenu, useEffect, waitForTask           |
 | `modes`      | Editor modes; Dev Mode; 代码生成; 文本审校; Figma Buzz; 营销资产                                                                               | codegen, textreview, BuzzAPI, figma_file                                                             |
+| `files` | Target by link; 按链接; 链接定位; 节点链接; 选错文件; 节点定位; 目标文件; linked node; file target | figma_file, figma_inspect |
 | `files`      | File identity; 文件身份; 文件连接; 打开文件; 当前打开的文件; 加载状态; 首次安装; 初次连接; first installation; file connection; editor loading | figma_status, figma_file                                                                             |
 | `files`      | Version checkpoint; 版本历史; 检查点; 备份; 保存版本; backup; version history                                                                  | saveVersionHistoryAsync, commitUndo, figma_file                                                      |
 | `execution`  | Page and viewport; 切换页面; 选择图层; 缩放视口; navigate; viewport                                                                            | figma_navigate, setCurrentPageAsync, scrollAndZoomIntoView                                           |
@@ -68,6 +69,8 @@ The first phrase names the task; semicolons separate search phrases. Symbol list
 | `layout`     | Coordinates and reparenting; 坐标; 重新挂载; reparent; transform                                                                     | relativeTransform, absoluteTransform, appendChild, rescale                                           |
 | `layout`     | 3D transforms; 三维旋转; 透视变换; 透视场景; Z 轴; perspective; transform3d; transformOrigin; scene3d | figma_run, figma_design_context |
 | `layout`     | Constraints and stacking; 约束; 层级; 叠放; constraints; stacking                                                                              | constraints, insertChild, clipsContent                                                               |
+| `text` | Edit text; 改文案; 改文字; 修改文本; 选中的文字; 替换文字; 更新文案; change copy; edit text | figma_edit, TextNode, characters, loadFontAsync, getRangeAllFontNames |
+| `concurrency` | Edit one layer; 改宽度; 调整宽度; 改尺寸; 改位置; 改圆角; 改透明度; 改填充色; 图层改名; change width; resize layer; change opacity | figma_edit |
 | `text`       | Load fonts; 加载字体; 字体缺失; font loading                                                                                                   | listAvailableFontsAsync, loadFontAsync, hasMissingFont                                               |
 | `text`       | Mixed text and links; 富文本; 混合字体; 超链接; mixed text; hyperlink                                                                          | getStyledTextSegments, setRangeFontName, setRangeHyperlink                                           |
 | `text`       | Variable fonts; 可变字体; 字重轴; variable font                                                                                                | FontNameInput, variationSettings, getFontFamilyVariationAxes                                         |
@@ -113,7 +116,7 @@ The first phrase names the task; semicolons separate search phrases. Symbol list
 | `cloud`      | Direct REST API; 云端版本; 评论; reactions; Webhooks; 团队; 文件夹; 日志; 分析; 云端接口                                                       | figma_rest                                                                                           |
 | `cloud`      | Separate cloud services; 云端建文件; Make; Specs; Code Layers; hosted service                                                                  | figma_api                                                                                            |
 | `cloud`      | Hosted Figma MCP; 远程工具; 云端创作; Shader; generative plugin; hosted Code Connect                                                           | figma_api                                                                                            |
-| `execution`  | Conditional edits; 并发; 多任务; 条件写入; 工作区; 冲突; concurrency; conflict                                                                 | figma_snapshot, figma_run                                                                            |
+| `concurrency` | Conditional edits; 多会话; 多个会话; 并发; 并行编辑; 同时使用; 同时编辑; 同一个文件; 条件写入; 多任务; 工作区; 冲突; concurrency; concurrent; multiple sessions; parallel edits; conflict | figma_file, figma_snapshot, figma_run, figma_job |
 
 ## Local and hosted execution
 

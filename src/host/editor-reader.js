@@ -7,7 +7,7 @@ function createEditorReader(options = {}) {
     return p[3] === 'branch' ? p[4] : p[2];
   };
   const fileKey = keyOf(expectedUrl);
-  const pluginId = options.pluginId || '1675211139174009382';
+  const { pluginId } = options;
   const chunks = window.rspackChunk_figma_web_bundler;
   if (!Array.isArray(chunks)) throw new Error('desktop_editor_not_ready');
   // Lazy chunks arrive after the editor store. Do not freeze the module table
@@ -29,16 +29,8 @@ function createEditorReader(options = {}) {
     const entries = Object.entries(factories()).filter(([, fn]) =>
       matches(String(fn)),
     );
-    if (!entries.length)
-      throw new Error(
-        domain === 'state'
-          ? 'desktop_editor_not_ready'
-          : `desktop_${domain}_not_ready`,
-      );
-    if (entries.length !== 1)
-      throw new Error(
-        `desktop_${domain}_${entries.length ? 'ambiguous' : 'schema_changed'}`,
-      );
+    if (!entries.length) throw new Error(`desktop_${domain}_not_ready`);
+    if (entries.length !== 1) throw new Error(`desktop_${domain}_ambiguous`);
     return entries[0];
   }
   function dependency(source, alias, domain) {
@@ -52,12 +44,44 @@ function createEditorReader(options = {}) {
       throw new Error(`desktop_${domain}_schema_changed`);
     return matches[0][1];
   }
-  const storeEntry = uniqueFactory(
-    (source) => /globalReduxStore\s*:\s*\(\)\s*=>/.test(source),
-    'state',
-  );
-  const store = require(storeEntry[0]).globalReduxStore;
-  if (typeof store?.getState !== 'function')
+  // The store export may be minified. Resolve how independent editor modules
+  // read openFile. Only inspect a unique, corroborated dependency. Never call
+  // the delayed debug API or evaluate arbitrary candidate modules.
+  function editorStore() {
+    const entries = Object.entries(factories());
+    const named = entries.filter(([, fn]) =>
+      /globalReduxStore\s*:\s*\(\)\s*=>/.test(String(fn)),
+    );
+    if (named.length > 1) throw new Error('desktop_state_ambiguous');
+    if (named.length) return require(named[0][0])?.globalReduxStore;
+    const candidates = new Map();
+    for (const [reader, fn] of entries) {
+      const source = String(fn);
+      if (!source.includes('.getState().openFile')) continue;
+      for (const [, alias, key] of source.matchAll(
+        /(?:^|[^\w$.])([\w$]+)\.([\w$]+)\.getState\(\)\.openFile\b/g,
+      )) {
+        if (alias === 'window') continue;
+        let id;
+        try {
+          id = dependency(source, alias, 'state');
+        } catch {
+          continue;
+        }
+        const ref = id + '.' + key;
+        if (!candidates.has(ref))
+          candidates.set(ref, { id, key, readers: new Set() });
+        candidates.get(ref).readers.add(reader);
+      }
+    }
+    if (candidates.size > 1) throw new Error('desktop_state_ambiguous');
+    const [candidate] = candidates.values();
+    if (!candidate || candidate.readers.size < 2)
+      throw new Error('desktop_state_not_ready');
+    return require(candidate.id)?.[candidate.key];
+  }
+  const store = editorStore();
+  if (typeof store?.getState !== 'function' || store === window.store)
     throw new Error('desktop_state_schema_changed');
   function check(requireOpenFile = true) {
     const openKey = store.getState().openFile?.key;
@@ -97,17 +121,17 @@ function createEditorReader(options = {}) {
         source.includes('allSavedPlugins:') &&
         source.includes('recentlyUsedPlugins:') &&
         lookup.test(source),
-      'state',
+      'registry',
     );
     const source = String(factory);
     const [, storeAlias, storeExport, keyAlias, keyExport] =
       source.match(lookup);
-    const registry = require(dependency(source, storeAlias, 'state'))?.[
+    const registry = require(dependency(source, storeAlias, 'registry'))?.[
       storeExport
     ];
-    const key = require(dependency(source, keyAlias, 'state'))?.[keyExport];
+    const key = require(dependency(source, keyAlias, 'registry'))?.[keyExport];
     if (typeof registry?.get !== 'function' || !key)
-      throw new Error('desktop_state_schema_changed');
+      throw new Error('desktop_registry_schema_changed');
     return registry.get(key) || {};
   }
   function launcher() {
@@ -242,6 +266,16 @@ function createEditorReader(options = {}) {
       check(false);
       const state = store.getState(),
         s = state.saveStatus;
+      const loaded = editorLoaded(state);
+      // No launcher discovery until the requested document has a canvas.
+      if (options.requireLoaded && !loaded)
+        throw new Error('desktop_editor_not_ready');
+      let matches = null;
+      const registry = probe(() => {
+        matches = Object.values(localExtensions(state)).filter(
+          (p) => p.plugin_id === pluginId,
+        ).length;
+      });
       return {
         url: location.href,
         documentReady: document.readyState,
@@ -249,15 +283,12 @@ function createEditorReader(options = {}) {
           typeof document.visibilityState === 'string'
             ? document.visibilityState === 'visible'
             : null,
-        editorLoaded: editorLoaded(state),
+        editorLoaded: loaded,
         openFileKey: state.openFile?.key || null,
-        nativePlugin: {
-          matches: Object.values(localExtensions(state)).filter(
-            (p) => p.plugin_id === pluginId,
-          ).length,
-        },
+        nativePlugin: { matches },
         desktopAdapter: {
-          revision: 1,
+          revision: 2,
+          registry,
           pluginLauncher: probe(launcher),
           widgetLauncher: probe(widgetLauncher),
         },
@@ -324,4 +355,27 @@ function createEditorReader(options = {}) {
     close() {},
   };
 }
-if (typeof module !== 'undefined') module.exports = { createEditorReader };
+// Passive discovery may still report a verified renderer URL when the
+// editor adapter is unavailable. Never use this fallback to attach or launch.
+function observeEditor(createReader, pluginId) {
+  try {
+    return createReader({ pluginId }).status();
+  } catch (error) {
+    const issue = String(error?.message || error);
+    if (
+      !/^desktop_(?:editor_not_ready|state_(?:not_ready|ambiguous|schema_changed))$/.test(
+        issue,
+      )
+    )
+      throw error;
+    return {
+      url: location.href,
+      documentReady: document.readyState,
+      editorLoaded: null,
+      saveStatus: null,
+      issue,
+    };
+  }
+}
+if (typeof module !== 'undefined')
+  module.exports = { createEditorReader, observeEditor };

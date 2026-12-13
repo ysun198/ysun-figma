@@ -20,8 +20,7 @@ const row = bridge.autoLayout('HORIZONTAL', {
   primaryAxisSizingMode: 'FIXED',
   counterAxisSizingMode: 'AUTO',
   itemSpacing: args.gap,
-});
-parent.appendChild(row);
+}, parent);
 const child = figma.createFrame();
 row.appendChild(child);
 child.resize(args.initialWidth, args.initialHeight);

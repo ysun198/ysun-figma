@@ -123,20 +123,17 @@ function createSearchQueries({
     }
     return node;
   }
-  function matchesNode(node, args, text) {
-    const name = text ? read(node, ['name']).name : null;
-    return (
-      (!args.types?.length || args.types.includes(node.type)) &&
-      (!text ||
-        (typeof name === 'string' && name.toLocaleLowerCase().includes(text)))
-    );
+  function matching(groups, node, types) {
+    if (types?.length && !types.includes(node.type)) return [];
+    if (!groups.some((g) => g.text)) return groups;
+    const name = read(node, ['name']).name?.toLocaleLowerCase();
+    return groups.filter((g) => !g.text || name?.includes(g.text));
   }
-  async function visitNode(node, args, text, project, pending, matches) {
-    if (node.type === 'PAGE')
+  async function descend(node, pending, types) {
+    // Page metadata lives on the document. A page cannot contain other pages.
+    if (node.type === 'PAGE') {
+      if (types?.length === 1 && types[0] === 'PAGE') return;
       await nativeRead('loadAsync', node.id, () => node.loadAsync());
-    if (matchesNode(node, args, text)) {
-      const match = await project(node);
-      if (match) matches.push(match);
     }
     if ('children' in node) {
       const children = node.children;
@@ -173,24 +170,62 @@ function createSearchQueries({
         : undefined,
     };
   }
-  async function findNodes(
-    args = {},
+  // Only the traversal is shared. Freeze each result (including its cursor)
+  // at exactly the point where that query would stop on its own.
+  async function scan(
+    args,
+    queries,
     project = (node) => foundNode(node, args.includeComponentMetadata === true),
   ) {
-    const issueStart = issues.length,
-      selected = await searchRoots(args);
-    const limit = args.limit ?? 100,
-      maxVisited = args.maxVisited ?? 5000;
-    const criteria = searchCriteria(args, selected),
-      pending = pendingNodes(args, criteria, selected),
-      matches = [];
-    const text = (args.query || '').toLocaleLowerCase();
-    let visited = 0;
-    while (pending.length && visited < maxVisited && matches.length < limit) {
+    const selected = await searchRoots(args);
+    const groups = queries.map(({ query = '', limit = 100 }) => ({
+      text: query.toLocaleLowerCase(),
+      limit,
+      nodes: [],
+      issues: [],
+      criteria: searchCriteria({ ...args, query }, selected),
+    }));
+    const pending = pendingNodes(args, groups[0].criteria, selected);
+    const maxVisited = args.maxVisited ?? 5000;
+    let visited = 0,
+      active = groups;
+    function finish(g) {
+      g.result = complete(
+        {
+          file: identity(),
+          nodes: g.nodes,
+          visited,
+          limits: { limit: g.limit, maxVisited },
+          traversalTruncated: !!pending.length,
+          truncated: !!pending.length,
+          ...continuation(pending, g.criteria),
+        },
+        g.issues,
+      );
+    }
+    function distribute(start, targets) {
+      if (issues.length > start)
+        for (const group of targets) group.issues.push(...issues.slice(start));
+    }
+    while (pending.length && visited < maxVisited && active.length) {
       const node = await nextNode(pending, selected);
       visited++;
+      let start = issues.length,
+        targets = active;
       try {
-        await visitNode(node, args, text, project, pending, matches);
+        targets = matching(active, node, args.types);
+        await descend(node, pending, args.types).catch((error) => {
+          issues.push({
+            nodeId: node.id,
+            field: 'traversal',
+            error: String(error.message || error),
+          });
+        });
+        distribute(start, active);
+        if (!targets.length) continue;
+        start = issues.length;
+        const match = await project(node);
+        if (match) for (const group of targets) group.nodes.push(match);
       } catch (error) {
         issues.push({
           nodeId: node.id,
@@ -198,19 +233,17 @@ function createSearchQueries({
           error: String(error.message || error).slice(0, 200),
         });
       }
+      distribute(start, targets);
+      if (targets.some((g) => g.nodes.length >= g.limit)) {
+        for (const g of targets) if (g.nodes.length >= g.limit) finish(g);
+        active = active.filter((g) => !g.result);
+      }
     }
-    return complete(
-      {
-        file: identity(),
-        nodes: matches,
-        visited,
-        traversalTruncated: pending.length > 0,
-        truncated: pending.length > 0,
-        limits: { limit, maxVisited },
-        ...continuation(pending, criteria),
-      },
-      issueStart,
-    );
+    for (const group of active) finish(group);
+    return groups.map((g) => g.result);
+  }
+  async function findNodes(args = {}, project) {
+    return (await scan(args, [args], project))[0];
   }
 
   async function styles() {
@@ -249,16 +282,14 @@ function createSearchQueries({
   }
 
   async function designSystem(args = {}) {
+    const queries = args.queries || [{ entity: 'component', query: '' }];
     if (
       args.cursor &&
-      (!args.queries ||
-        args.queries.length !== 1 ||
-        args.queries[0].entity !== 'component')
+      (queries.length !== 1 || queries[0].entity !== 'component')
     )
       throw new Error(
         'Continue a component cursor with exactly its original component query',
       );
-    const queries = args.queries || [{ entity: 'component', query: '' }];
     const localVariables = queries.some((item) => item.entity === 'variable')
       ? await nativeRead('getLocalVariablesAsync', figma.root.id, () =>
           figma.variables.getLocalVariablesAsync(),
@@ -304,22 +335,27 @@ function createSearchQueries({
         });
       }
     }
+    const components = queries.filter((q) => q.entity === 'component');
+    const found = components.length
+      ? await scan(
+          {
+            ...args,
+            types: ['COMPONENT', 'COMPONENT_SET', 'INSTANCE'],
+            includeComponentMetadata: true,
+          },
+          components,
+        )
+      : [];
     const results = [];
+    let index = 0;
     for (const item of queries) {
       const text = item.query.toLocaleLowerCase(),
         limit = item.limit ?? 100;
-      if (item.entity === 'component')
-        results.push({
-          query: item,
-          ...(await findNodes({
-            ...args,
-            query: item.query,
-            limit,
-            types: ['COMPONENT', 'COMPONENT_SET', 'INSTANCE'],
-            includeComponentMetadata: true,
-          })),
-        });
-      else {
+      if (item.entity === 'component') {
+        // The scan's file identity and timings belong to the whole batch.
+        const { nodes, file, nativeReads, ...page } = found[index++];
+        results.push({ query: item, items: nodes, ...page });
+      } else {
         const source =
           item.entity === 'variable'
             ? [...localVariables, ...libraryVariables]

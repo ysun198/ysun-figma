@@ -1,7 +1,6 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
+const { runUI } = require('./helpers/runtime.cjs');
 const test = require('node:test');
 
 test(
@@ -52,10 +51,7 @@ test(
         };
       },
     });
-    vm.runInContext(
-      fs.readFileSync(path.join(__dirname, '../src/figma/ui.js'), 'utf8'),
-      context,
-    );
+    runUI(context);
     assert.match(vm.runInContext('direct.clientId', context), /^[a-f0-9]{32}$/);
     assert.ok(messages.some((message) => message.type === 'UI_READY'));
     const editor = {};
@@ -184,10 +180,7 @@ test('an uncertain receipt retains its identity and cannot be cleared by re-pair
       };
     },
   });
-  vm.runInContext(
-    fs.readFileSync(path.join(__dirname, '../src/figma/ui.js'), 'utf8'),
-    context,
-  );
+  runUI(context);
   vm.runInContext(
     'direct.token="original";direct.context={fileName:"test",protocolVersion:3};',
     context,
@@ -266,10 +259,7 @@ test('multi-export delivery resumes at the last confirmed file and retries only 
       return response(200, { name, size: 1, sha256: name });
     },
   });
-  vm.runInContext(
-    fs.readFileSync(path.join(__dirname, '../src/figma/ui.js'), 'utf8'),
-    context,
-  );
+  runUI(context);
   const done = context
     .execute({ id: 'partial-export', kind: 'exec', options: {} })
     .catch(() => {});
@@ -343,10 +333,7 @@ test('revoking a grant stops a late poll from starting a native write', async ()
       return poll.promise;
     },
   });
-  vm.runInContext(
-    fs.readFileSync(path.join(__dirname, '../src/figma/ui.js'), 'utf8'),
-    context,
-  );
+  runUI(context);
   const done = vm.runInContext(
     'direct.token="test"; direct.grantToken="grant"; run()',
     context,

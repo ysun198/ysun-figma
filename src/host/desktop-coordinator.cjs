@@ -1,6 +1,12 @@
 const path = require('node:path');
 const { resolved } = require('./execution.cjs');
 const {
+  matchingClients,
+  resolveTarget,
+  sameFile,
+  targetIdentity,
+} = require('./targets.cjs');
+const {
   profileInfo,
   profiles,
   prepareWidget,
@@ -24,16 +30,16 @@ function createDesktopCoordinator({
   launchDesktop = require('./desktop.cjs').launchDesktop,
   connectNative = require('./native-lifecycle.cjs').connectNativeFile,
 }) {
-  const nativeRecoveries = new Set();
+  const nativeRecoveries = new Map();
   let desktopRecovering = false;
-  function beforeDesktopRestart(ownedOperationId) {
+  function beforeDesktopRestart(ownedOperationId, ownedFileKey) {
     const observed = activeClients().map(({ id, instanceId }) => ({
       id,
       instanceId,
     }));
     if (
       desktopRecovering ||
-      nativeRecoveries.size > 1 ||
+      [...nativeRecoveries.keys()].some((key) => key !== ownedFileKey) ||
       execution
         .unresolved()
         .some(
@@ -71,16 +77,21 @@ function createDesktopCoordinator({
     return launchDesktop(fileKey, { beforeRestart: beforeDesktopRestart });
   }
 
-  async function connect({
-    fileKey,
-    targetId,
-    clientId,
-    profile = 'default',
-    widgetNodeId,
-    operationId,
-    restart = false,
-  }) {
-    const { pluginId } = profileInfo(profile);
+  async function connect(
+    {
+      fileKey,
+      targetId,
+      clientId,
+      profile = 'default',
+      widgetNodeId,
+      operationId,
+      restart = false,
+    },
+    open = false,
+  ) {
+    profileInfo(profile);
+    if (!/^[A-Za-z0-9]{6,100}$/.test(fileKey || ''))
+      throw problem(400, 'Invalid Figma file key');
     if (
       profile === 'widget' &&
       !/^[A-Za-z0-9_-]{8,100}$/.test(operationId || '')
@@ -89,33 +100,26 @@ function createDesktopCoordinator({
         400,
         'Widget connection can insert a widget; supply a stable operationId and an existing widgetNodeId when reconnecting',
       );
-    async function recoverNativeSession() {
-      const nativeClients = catalog
-        .decorate(activeClients())
-        .filter(
-          (c) =>
-            c.connected &&
-            c.fileKey === fileKey &&
-            c.pluginId === pluginId &&
-            (!clientId || c.id === clientId),
-        );
-      if (nativeClients.length > 1)
-        throw Object.assign(
-          problem(409, 'Select the exact connected Figma client'),
-          { code: 'FILE_AMBIGUOUS', clients: nativeClients },
-        );
-      const active = nativeClients[0];
-      if (clientId && !active)
-        throw problem(409, 'The requested Figma client is no longer connected');
+    function checkRecovery(connected, active) {
+      // After the original client has gone, reconnecting may be the only
+      // way to inspect an uncertain edit. The ledger still blocks all writes.
+      // Never replace a connected instance or insert a Widget for this path.
+      const inspection =
+        profile === 'default' &&
+        !restart &&
+        !connected.some((c) => c.fileKey === fileKey);
       if (
         execution
           .unresolved()
           .some(
             (job) =>
+              !(inspection && job.status === 'outcome_unknown') &&
               (profile !== 'widget' || job.id !== operationId) &&
-              (job.target?.fileKey === fileKey ||
-                job.target?.fileKeys?.includes(fileKey) ||
-                job.target?.clientId === active?.id) &&
+              job.target &&
+              sameFile(
+                job.target,
+                active ? targetIdentity(active) : { fileKey },
+              ) &&
               !resolved(job),
           )
       )
@@ -123,6 +127,39 @@ function createDesktopCoordinator({
           409,
           'Finish or reconcile original operations before recovering the native plugin',
         );
+    }
+    async function recoverNativeSession() {
+      const selector = { fileKey, profile, clientId };
+      const connected = catalog.decorate(activeClients());
+      const nativeClients = matchingClients(selector, connected);
+      if (nativeClients.length > 1)
+        throw Object.assign(
+          problem(409, 'Select the exact connected Figma client'),
+          { code: 'FILE_AMBIGUOUS', clients: nativeClients },
+        );
+      const active = nativeClients[0];
+      if (
+        open &&
+        active &&
+        !active.needsPluginUpdate &&
+        !restart &&
+        !targetId &&
+        !widgetNodeId
+      )
+        return {
+          state: 'connected',
+          clientId: active.id,
+          targeting: resolveTarget(selector, nativeClients).targeting,
+        };
+      if (clientId && !active)
+        throw problem(409, 'The requested Figma client is no longer connected');
+      checkRecovery(connected, active);
+      const beforeRestart = () =>
+        beforeDesktopRestart(
+          profile === 'widget' ? operationId : undefined,
+          fileKey,
+        );
+      if (open && !active) await launchDesktop(fileKey, { beforeRestart });
       const pairing = createPairing();
       let result;
       try {
@@ -133,10 +170,7 @@ function createDesktopCoordinator({
           widgetNodeId,
           pairingCode: pairing.code,
           ...(clientId ? { expectedClient: active } : {}),
-          beforeRestart: () =>
-            beforeDesktopRestart(
-              profile === 'widget' ? operationId : undefined,
-            ),
+          beforeRestart,
           restart: restart || !!active?.needsPluginUpdate,
           ...(expectedNativeBuild ? { expectedNativeBuild } : {}),
         });
@@ -150,6 +184,7 @@ function createDesktopCoordinator({
       const client = clients.get(result.native?.clientId);
       if (
         !client ||
+        client.pluginId !== profiles[profile].pluginId ||
         client.instanceId !== result.native.instanceId ||
         client.documentId !== result.native.documentId ||
         !clientStatus(client).connected
@@ -171,14 +206,26 @@ function createDesktopCoordinator({
       return { ...result, clientId: client.id };
     }
     async function recoverNative() {
-      if (nativeRecoveries.has(fileKey))
+      // Only identical connections can share a launcher and pairing. Explicit
+      // restarts and Widget insertions have their own side effects/receipts.
+      const signature =
+        !restart && profile !== 'widget'
+          ? JSON.stringify([open, profile, targetId, clientId])
+          : null;
+      if (desktopRecovering) throw problem(409, 'Figma Desktop is restarting');
+      const pending = nativeRecoveries.get(fileKey);
+      if (pending) {
+        if (signature && signature === pending.signature)
+          return pending.promise;
         throw problem(
           409,
           'Native connection recovery is already in progress for this file',
         );
-      nativeRecoveries.add(fileKey);
+      }
+      const promise = Promise.resolve().then(recoverNativeSession);
+      nativeRecoveries.set(fileKey, { signature, promise });
       try {
-        return await recoverNativeSession();
+        return await promise;
       } finally {
         nativeRecoveries.delete(fileKey);
       }

@@ -45,7 +45,11 @@ function editor(prepare = () => {}) {
     origin: 'https://www.figma.com',
   };
   const reader = vm.runInNewContext(
-    '(' + createEditorReader.toString() + ')()',
+    '(' +
+      createEditorReader.toString() +
+      ')(' +
+      JSON.stringify({ pluginId: require('../manifest.json').id }) +
+      ')',
     {
       window: {
         rspackChunk_figma_web_bundler: chunks,
@@ -299,15 +303,16 @@ test('new editors read local plugin registrations from the app menu registry', (
   assert.equal(f.reader.status().nativePlugin.matches, 0);
   assert.throws(() => f.reader.start(), /desktop_plugin_not_imported/);
 });
-for (const booting of [false, true])
-  test(`new native pairing waits for readiness and uses only the owned context without GUI: ${booting ? 'cold startup' : 'ready'}`, async () => {
+for (const scenario of ['ready', 'cold startup', 'interrupted launch'])
+  test(`native pairing retries only before launching in the owned context: ${scenario}`, async () => {
+    const booting = scenario === 'cold startup';
     let listener,
       connected = false,
       started = 0,
       creates = 0,
       statuses = 0;
     const calls = [];
-    const result = await connectNativeFile({
+    const pairing = connectNativeFile({
       fileKey: 'CloudFile12',
       pairingCode: 'a'.repeat(32),
       connect: async () => ({
@@ -315,7 +320,9 @@ for (const booting of [false, true])
           listener = fn;
           return () => {};
         },
-        close() {},
+        close() {
+          calls.push({ method: 'release' });
+        },
         async call(method, params = {}, sessionId) {
           calls.push({ method, params, sessionId });
           if (method === 'Target.getTargets')
@@ -394,6 +401,8 @@ for (const booting of [false, true])
             }
             if (name === 'start') {
               started++;
+              if (scenario === 'interrupted launch' && started === 1)
+                throw new Error('desktop_editor_not_ready');
               return { result: { value: { state: 'starting' } } };
             }
             return { result: { value: null } };
@@ -408,9 +417,25 @@ for (const booting of [false, true])
         },
       }),
     });
-    assert.equal(result.state, 'connected');
-    assert.equal(result.native.documentId, 'd'.repeat(32));
+    if (scenario === 'interrupted launch') {
+      await assert.rejects(pairing, /desktop_editor_not_ready/);
+      assert.equal(connected, false);
+    } else {
+      const result = await pairing;
+      assert.equal(result.state, 'connected');
+      assert.equal(result.native.documentId, 'd'.repeat(32));
+    }
     assert.equal(started, 1);
+    const probes = calls
+      .filter((c) => c.method === 'Target.getTargets' || c.method === 'release')
+      .map((c) => c.method);
+    assert.deepEqual(
+      probes,
+      Array.from({ length: booting ? 5 : 1 }, () => [
+        'Target.getTargets',
+        'release',
+      ]).flat(),
+    );
     assert(!calls.some((c) => /Input\.|Page.navigate/.test(c.method)));
   });
 
@@ -734,4 +759,59 @@ test('Widget cold start activates the exact hidden renderer before mounting, pre
   assert.equal(activated, 1);
   assert.equal(result.widgetNodeId, '11:4');
   assert.equal(result.activatedEditor, true);
+});
+
+test('a renamed editor store requires independent readers of the same export', () => {
+  function renamed({ modules, factories, factory }) {
+    delete factories[101];
+    modules[908] = { z$: modules[101].globalReduxStore };
+    factories[104] = factory(
+      '104(a,b,c){var $a=c(908);return $a.z$.getState().openFile?.key}',
+    );
+    factories[105] = factory(
+      '105(a,b,c){var u=c(908);return u.z$.getState().openFile}',
+    );
+    factories[106] = factory('106(){return window.store.getState().openFile}');
+  }
+  const f = editor(renamed);
+  assert.equal(f.reader.status().openFileKey, 'CloudFile12');
+  assert.equal(f.reader.status().editorLoaded, true);
+  f.state.openFile = { key: 'Different12' };
+  assert.throws(() => f.reader.start(), /file_identity_changed/);
+  assert.equal(f.runs.length, 0);
+  assert.throws(
+    () =>
+      editor((parts) => {
+        renamed(parts);
+        delete parts.factories[105];
+        parts.factories[104] = parts.factory(
+          '104(a,b,c){var u=c(908);return u.z$.getState().openFile || u.z$.getState().openFile}',
+        );
+      }),
+    /desktop_state_not_ready/,
+  );
+  assert.throws(
+    () =>
+      editor((parts) => {
+        renamed(parts);
+        parts.factories[107] = parts.factory(
+          '107(a,b,c){var x=c(909);return x.z$.getState().openFile}',
+        );
+      }),
+    /desktop_state_ambiguous/,
+  );
+});
+test('an unavailable plugin registry preserves verified editor state and blocks launching', () => {
+  const f = editor(({ state }) => {
+    delete state.localPlugins;
+  });
+  const state = f.reader.status();
+  assert.equal(state.editorLoaded, true);
+  assert.equal(state.nativePlugin.matches, null);
+  assert.equal(
+    state.desktopAdapter.registry.issue,
+    'desktop_registry_not_ready',
+  );
+  assert.throws(() => f.reader.start(), /desktop_registry_not_ready/);
+  assert.equal(f.runs.length, 0);
 });

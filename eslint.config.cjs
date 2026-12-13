@@ -44,6 +44,10 @@ module.exports = [
     languageOptions: { globals: globals.browser },
   },
   {
+    files: ['src/figma/ui.js'],
+    languageOptions: { globals: { relayOrigin: 'readonly' } },
+  },
+  {
     files: [
       'src/shared/core.js',
       'src/host/account-reader.js',
@@ -58,9 +62,10 @@ module.exports = [
     // Native source files are concatenated into one Figma script.
     files: [
       'src/shared/core.js',
-      'src/figma/observation.js',
       'src/figma/design-queries.js',
       'src/figma/script-runtime.js',
+      'src/figma/edit.js',
+      'src/figma/compose.js',
       'src/figma/native-runtime.js',
       'src/figma/widget-runtime.js',
       'src/figma/dev-runtime.js',
@@ -71,7 +76,11 @@ module.exports = [
     },
   },
   {
-    files: ['src/figma/design-queries.js', 'src/figma/queries/**/*.js'],
+    files: [
+      'src/figma/design-queries.js',
+      'src/figma/observation.js',
+      'src/figma/queries/**/*.js',
+    ],
     languageOptions: {
       sourceType: 'commonjs',
       globals: { setTimeout: 'readonly', clearTimeout: 'readonly' },
@@ -84,8 +93,27 @@ module.exports = [
         figma: 'readonly',
         createDesignQueries: 'readonly',
         nativeObservation: 'readonly',
+        uniqueChild: 'readonly',
+        composeFrame: 'readonly',
+        setTextFields: 'readonly',
         formatBridgeError: 'readonly',
         validArtifactName: 'readonly',
+      },
+    },
+  },
+  {
+    files: ['src/figma/compose.js'],
+    languageOptions: { globals: { figma: 'readonly' } },
+  },
+  {
+    files: ['src/figma/edit.js'],
+    languageOptions: {
+      globals: {
+        figma: 'readonly',
+        nativeFonts: 'readonly',
+        loadNativeFonts: 'readonly',
+        ancestry: 'readonly',
+        nodeIndex: 'readonly',
       },
     },
   },
@@ -99,6 +127,7 @@ module.exports = [
         BRIDGE_RUNTIME_VERSION: 'readonly',
         BRIDGE_PROTOCOL_VERSION: 'readonly',
         executeScript: 'readonly',
+        executeEdit: 'readonly',
         startWidgetPlugin: 'readonly',
         startCodegenPlugin: 'readonly',
         formatBridgeError: 'readonly',

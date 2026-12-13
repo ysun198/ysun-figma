@@ -71,6 +71,7 @@ module.exports = [
   'explicitVariableModes',
   'resolvedVariableModes',
   'componentProperties',
+  'overrides',
   'variantProperties',
   'reactions',
   'exportSettings',

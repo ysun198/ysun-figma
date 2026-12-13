@@ -5,11 +5,16 @@ const { createSearchQueries } = require('./queries/search.js');
 const { createAssetQueries } = require('./queries/assets.js');
 const { createInspectionQueries } = require('./queries/inspection.js');
 const { createMotionQueries } = require('./queries/motion.js');
-function createDesignQueries(figma, bridge, log = () => {}) {
+function createDesignQueries(
+  figma,
+  bridge,
+  log = () => {},
+  exportedFiles = [],
+) {
   const core = createQueryCore(figma, bridge, log);
   const resources = createResourceQueries(core);
   const search = createSearchQueries({ ...core, ...resources });
-  const assets = createAssetQueries(core);
+  const assets = createAssetQueries({ ...core, exportedFiles });
   const inspection = createInspectionQueries({
     ...core,
     ...resources,
@@ -44,4 +49,4 @@ function createDesignQueries(figma, bridge, log = () => {}) {
     ]),
   );
 }
-module.exports = { createDesignQueries };
+module.exports = { createDesignQueries, ...require('./observation.js') };
