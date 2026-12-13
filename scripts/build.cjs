@@ -118,13 +118,13 @@ function compilePlugin(directory = root) {
       'const YSUN_WIDGET_RENDER = null; // YSUN_WIDGET_DEFINITION\n' + code,
     'profiles/widget/ui.html': ui,
   };
-  return { files, uiScript, nativeEntry };
+  return { files, programs: { ui: uiScript, native: code, nativeEntry } };
 }
 function generatedFiles(directory) {
   return compilePlugin(directory).files;
 }
 function build(check = false) {
-  const generated = generatedFiles(),
+  const { files: generated, programs } = compilePlugin(),
     pkg = require('../package.json');
   const iconSource =
     require('../plugin.json').extensions[
@@ -141,20 +141,26 @@ function build(check = false) {
     ),
   };
   if (!check) fs.rmSync(output, { recursive: true, force: true });
-  for (const [file, content] of Object.entries(contents)) {
-    const destination = path.join(output, file),
-      bytes = Buffer.from(content);
+  function emit(destination, content) {
+    const bytes = Buffer.from(content);
     if (check) {
       if (
         !fs.existsSync(destination) ||
         !fs.readFileSync(destination).equals(bytes)
       )
-        throw new Error(`${file} is stale; run npm run build`);
+        throw new Error(
+          `${path.relative(root, destination)} is stale; run npm run build`,
+        );
     } else {
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       fs.writeFileSync(destination, bytes);
     }
   }
+  for (const [file, content] of Object.entries(contents))
+    emit(path.join(output, file), content);
+  // Share the exact programs across test workers before wrapping the UI
+  // in HTML. The test fixture stays outside the distributable plugin.
+  emit(path.join(root, 'build/test-programs.json'), JSON.stringify(programs));
   if (
     check &&
     JSON.stringify(publicEntries(output)) !==
@@ -164,4 +170,4 @@ function build(check = false) {
   return output;
 }
 if (require.main === module) build(process.argv.includes('--check'));
-module.exports = { build, compilePlugin, generatedFiles, output };
+module.exports = { build, generatedFiles, output };
