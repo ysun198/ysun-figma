@@ -91,8 +91,8 @@ function fixture(t) {
   return { root, state, pkg, source, release, privateKey };
 }
 test('live update status separates the running installation from the last checked version without changing scheduling state', (t) => {
-  fixture(t);
-  const directory = path.join(process.env.FIGMA_PLUGIN_STATE_DIR, 'updates');
+  const f = fixture(t);
+  const directory = path.join(f.state, 'updates');
   fs.mkdirSync(directory, { recursive: true });
   const state = {
     stage: 'current',
@@ -266,7 +266,7 @@ test('a release withdrawn while edits are busy is never activated later', async 
   assert.equal(updateStatus().installedVersion, '1.0.0');
   assert(
     !fs
-      .readdirSync(path.join(process.env.FIGMA_PLUGIN_STATE_DIR, 'updates'))
+      .readdirSync(path.join(f.state, 'updates'))
       .some((v) => v.startsWith('.download-')),
   );
 });
@@ -338,10 +338,7 @@ test('a corrupted cached feed cannot become trusted through a 304 response', asy
   });
   await first.check();
   first.dispose();
-  const file = path.join(
-    process.env.FIGMA_PLUGIN_STATE_DIR,
-    'updates/status.json',
-  );
+  const file = path.join(f.state, 'updates/status.json');
   const state = JSON.parse(fs.readFileSync(file));
   assert(state.feed);
   state.feed.envelope.payload = Buffer.from('{}').toString('base64');
@@ -609,7 +606,7 @@ test('stopping a download cancels network IO and removes staging without activat
   );
   assert(
     !fs
-      .readdirSync(path.join(process.env.FIGMA_PLUGIN_STATE_DIR, 'updates'))
+      .readdirSync(path.join(f.state, 'updates'))
       .some((v) => v.startsWith('.download-')),
   );
 });
@@ -792,14 +789,11 @@ test('the candidate installer reports an unhealthy release and restores working 
     '1.0.0',
   );
   assert.equal(
-    fs.readFileSync(
-      path.join(process.env.FIGMA_PLUGIN_STATE_DIR, 'plugin/plugin-runtime.js'),
-      'utf8',
-    ),
+    fs.readFileSync(path.join(f.state, 'plugin/plugin-runtime.js'), 'utf8'),
     '1.0.0',
   );
-  assert.deepEqual(
-    fs.readdirSync(path.join(process.env.FIGMA_PLUGIN_STATE_DIR, 'companion')),
-    ['current', 'releases'],
-  );
+  assert.deepEqual(fs.readdirSync(path.join(f.state, 'companion')), [
+    'current',
+    'releases',
+  ]);
 });

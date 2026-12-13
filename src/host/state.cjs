@@ -6,11 +6,7 @@ const {
   writePrivateFile,
   writePrivateJson,
 } = require('./private-state.cjs');
-const {
-  extraProfilesInstalled,
-  installExtraProfiles,
-} = require('./native-profiles.cjs');
-const nativeFiles = ['manifest.json', 'plugin-runtime.js', 'ui.html'];
+const { pluginInstalled, installPlugin } = require('./native-profiles.cjs');
 
 function readNativeBuild(sourceRoot = path.resolve(__dirname, '../..')) {
   let source;
@@ -34,35 +30,6 @@ function readNativeBuild(sourceRoot = path.resolve(__dirname, '../..')) {
 
 const connectionPath = () =>
   path.join(bridgeStateDirectory(), 'connection.json');
-
-// The stable installation survives host cache eviction. Only Figma entrypoints
-// are copied; credentials and receipts never enter the plugin directory.
-function pluginInstalled(sourceRoot) {
-  const directory = path.join(bridgeStateDirectory(), 'plugin');
-  return (
-    nativeFiles.every((name) => {
-      const target = path.join(directory, name);
-      return (
-        fs.existsSync(target) &&
-        fs
-          .readFileSync(target)
-          .equals(fs.readFileSync(path.join(sourceRoot, name)))
-      );
-    }) && extraProfilesInstalled(sourceRoot)
-  );
-}
-function installPlugin(sourceRoot) {
-  const directory = path.join(bridgeStateDirectory(), 'plugin');
-  privateDirectory(directory);
-  for (const name of nativeFiles) {
-    const source = fs.readFileSync(path.join(sourceRoot, name));
-    const target = path.join(directory, name);
-    if (!fs.existsSync(target) || !fs.readFileSync(target).equals(source))
-      writePrivateFile(target, source);
-  }
-  installExtraProfiles(sourceRoot);
-  return path.join(directory, 'manifest.json');
-}
 
 module.exports = {
   readNativeBuild,

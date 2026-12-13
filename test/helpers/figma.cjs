@@ -1,5 +1,4 @@
-const fs = require('node:fs');
-const path = require('node:path');
+const { nativePlugin } = require('./runtime.cjs');
 const vm = require('node:vm');
 
 // Native API boundary double: models ownership, removal and injected failures;
@@ -180,13 +179,7 @@ function fixture() {
     setTimeout,
     clearTimeout,
   });
-  vm.runInContext(
-    fs.readFileSync(
-      path.join(require('../../scripts/build.cjs').output, 'plugin-runtime.js'),
-      'utf8',
-    ),
-    context,
-  );
+  nativePlugin.runInContext(context);
   context.figma = figma;
   return {
     api: context,

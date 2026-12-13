@@ -11,6 +11,7 @@ const {
   pluginInstalled,
   installPlugin,
 } = require('./state.cjs');
+const { nativeEntries } = require('./native-profiles.cjs');
 const { readConnection, bridgeRequest } = require('./bridge-client.cjs');
 const { acquireProcessLock } = require('./process-lock.cjs');
 const product = require('../../package.json').name;
@@ -287,28 +288,18 @@ function reusableInstallation(requested) {
   return busy() || generation() !== before ? null : ready;
 }
 function snapshotEntrypoints(state, next, staging) {
-  const entries = [
-    'plugin/manifest.json',
-    'plugin/plugin-runtime.js',
-    'plugin/ui.html',
-  ];
-  for (const profile of ['dev', 'widget']) {
-    if (fs.existsSync(path.join(next, 'profiles', profile, 'manifest.json')))
-      entries.push(
-        ...['manifest.json', 'code.js', 'ui.html'].map(
-          (name) => profile + '/' + name,
-        ),
-      );
-  }
+  const entries = nativeEntries(next, state);
   const snapshot = path.join(staging, 'native');
-  for (const entry of entries) {
-    const file = path.join(state, entry);
-    if (!fs.existsSync(file)) continue;
+  for (const { entry, target: file, stat } of entries) {
+    if (!stat) continue;
     const saved = path.join(snapshot, entry);
     privateDirectory(path.dirname(saved));
     fs.copyFileSync(file, saved, fs.constants.COPYFILE_EXCL);
   }
-  writePrivateJson(path.join(snapshot, 'entries.json'), entries);
+  writePrivateJson(
+    path.join(snapshot, 'entries.json'),
+    entries.map((e) => e.entry),
+  );
 }
 
 async function activateRelease(source) {

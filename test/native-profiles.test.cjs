@@ -4,11 +4,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
+const { nativePlugin, nativeEntry } = require('./helpers/runtime.cjs');
 const {
   widgetCode,
   prepareWidget,
-  extraProfilesInstalled,
-  installExtraProfiles,
+  pluginInstalled,
+  installPlugin,
 } = require('../src/host/native-profiles.cjs');
 
 test('persistent Widget render definitions execute in Figma, retain state, and survive installation updates', (t) => {
@@ -26,7 +27,7 @@ test('persistent Widget render definitions execute in Figma, retain state, and s
     "return function(){const [value]=widget.useSyncedState('label','saved');return widget.h(widget.Text,{},value);};",
   );
   const built = require('../scripts/build.cjs').output;
-  installExtraProfiles(built);
+  installPlugin(built);
   const devFiles = ['manifest.json', 'code.js', 'ui.html'].map((f) =>
     path.join(directory, 'dev', f),
   );
@@ -42,14 +43,14 @@ test('persistent Widget render definitions execute in Figma, retain state, and s
     beforeStats,
     'Preparing Widget must not trigger a Dev plugin reload',
   );
-  installExtraProfiles(built);
+  installPlugin(built);
   assert.deepEqual(
     devFiles.map((f) => fs.statSync(f, { bigint: true }).ctimeNs),
     beforeStats,
     'An unchanged install must leave Dev files untouched',
   );
   assert.match(result.definitionSha256, /^[a-f0-9]{64}$/);
-  assert(extraProfilesInstalled(require('../scripts/build.cjs').output));
+  assert(pluginInstalled(require('../scripts/build.cjs').output));
   assert.equal(
     fs.statSync(path.join(directory, 'widget/definition.js')).mode & 0o777,
     0o600,
@@ -70,6 +71,17 @@ test('persistent Widget render definitions execute in Figma, retain state, and s
     figma: { widget, editorType: 'figma', mode: 'default' },
   });
   assert.deepEqual(Array.from(render().children), ['persisted']);
+  const definition = path.join(directory, 'widget/definition.js');
+  const original = fs.readFileSync(definition);
+  fs.writeFileSync(modulePath, 'return function NewWidget(){};');
+  const entry = path.join(directory, 'widget/code.js');
+  fs.renameSync(entry, path.join(directory, 'saved.js'));
+  fs.symlinkSync('../saved.js', entry);
+  assert.throws(
+    () => prepareWidget(modulePath, built),
+    /regular native plugin file/,
+  );
+  assert.deepEqual(fs.readFileSync(definition), original);
   assert.throws(
     () =>
       widgetCode(
@@ -98,17 +110,9 @@ test('Widget effects open one bridge and one retained task despite repeated rend
     AutoLayout: 'AutoLayout',
     Text: 'Text',
   };
-  const context = vm.createContext({
-    figma: { widget },
-    startNativePlugin: () => starts++,
-  });
-  vm.runInContext(
-    fs.readFileSync(
-      path.resolve(__dirname, '../src/figma/widget-runtime.js'),
-      'utf8',
-    ) + '\nstartWidgetPlugin();',
-    context,
-  );
+  const context = vm.createContext({ figma: { widget, editorType: 'figma' } });
+  nativePlugin.runInContext(context);
+  context.startNativePlugin = () => starts++;
   component();
   component();
   effects.forEach((fn) => fn());
@@ -120,6 +124,8 @@ test('codegen uses the actual generate callback, remains read-only, and supports
   let handler;
   const context = vm.createContext({
     figma: {
+      mode: 'codegen',
+      editorType: 'dev',
       codegen: {
         on: (event, fn) => {
           assert.equal(event, 'generate');
@@ -128,13 +134,7 @@ test('codegen uses the actual generate callback, remains read-only, and supports
       },
     },
   });
-  vm.runInContext(
-    fs.readFileSync(
-      path.resolve(__dirname, '../src/figma/dev-runtime.js'),
-      'utf8',
-    ) + '\nstartCodegenPlugin();',
-    context,
-  );
+  nativePlugin.runInContext(context);
   const node = {
     id: '1:2',
     name: 'QA',
@@ -168,16 +168,7 @@ test('Widget bridge identity uses widgetId when the public Plugin API omits plug
     BRIDGE_RUNTIME_VERSION: 33,
     BRIDGE_PROTOCOL_VERSION: 3,
   });
-  const source = fs.readFileSync(
-    path.resolve(__dirname, '../src/figma/native-runtime.js'),
-    'utf8',
-  );
-  vm.runInContext(
-    source.slice(0, source.lastIndexOf("if (typeof figma !== 'undefined')")) +
-      String.fromCharCode(10) +
-      'startNativePlugin();',
-    context,
-  );
+  nativeEntry.runInContext(context);
   await figma.ui.onmessage({ type: 'UI_READY' });
   assert.equal(messages.at(-1).pluginId, '1700202761156255033');
 });

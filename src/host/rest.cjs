@@ -1,7 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { bridgeStateDirectory, writePrivateJson } = require('./state.cjs');
+const { isDeepStrictEqual } = require('node:util');
+const {
+  bridgeStateDirectory,
+  writePrivateJson,
+  writePrivateFile,
+} = require('./private-state.cjs');
 const reference = path.resolve(__dirname, '../../skills/ysun-figma/references');
 const spec = require(path.join(reference, 'rest-api.json'));
 const provenance = require(path.join(reference, 'REST-API-SOURCE.json'));
@@ -42,7 +47,7 @@ function privateJson(file) {
     );
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
-function credentials(profile = 'default') {
+function readCredential(profile = 'default') {
   if (!['default', 'org', 'scim'].includes(profile))
     throw failure('REST_AUTH_INVALID', 'Unknown credential profile');
   const config = fs.existsSync(configPath()) ? privateJson(configPath()) : {};
@@ -55,7 +60,7 @@ function credentials(profile = 'default') {
   const token = fromEnvironment || saved.accessToken;
   if (token && (typeof token !== 'string' || /[\r\n]/.test(token)))
     throw failure('REST_AUTH_INVALID', 'Invalid access token');
-  return {
+  const auth = {
     ...saved,
     token,
     credentialFile,
@@ -75,6 +80,10 @@ function credentials(profile = 'default') {
         ? 'private_file'
         : null,
   };
+  return { auth, saved };
+}
+function credentials(profile) {
+  return readCredential(profile).auth;
 }
 const verified = new Map();
 const verifying = new Map();
@@ -85,22 +94,15 @@ async function verifiedCredentials({
 } = {}) {
   if (request && operation(request.endpoint).credentialProfile === 'public')
     return { type: 'public', accountId: 'public-scim' };
-  const auth = credentials(profile);
+  const snapshot = readCredential(profile);
+  const { auth } = snapshot;
   if (request) assertAuthentication(request, auth);
   const key = crypto
     .createHash('sha256')
-    .update(
-      JSON.stringify([
-        auth.type,
-        auth.token,
-        auth.credentialFile,
-        auth.accountId,
-        profile,
-      ]),
-    )
+    .update(JSON.stringify(snapshot))
     .digest('hex');
   if (verifying.has(key)) return verifying.get(key);
-  const task = verifyCredentials(send, profile);
+  const task = verifyCredentials(send, snapshot);
   verifying.set(key, task);
   try {
     return await task;
@@ -108,7 +110,8 @@ async function verifiedCredentials({
     if (verifying.get(key) === task) verifying.delete(key);
   }
 }
-async function refreshCredential(auth, send) {
+async function refreshCredential(snapshot, send) {
+  const { auth, saved } = snapshot;
   if (
     !auth.refreshToken ||
     !auth.clientId ||
@@ -146,21 +149,30 @@ async function refreshCredential(auth, send) {
     throw failure('REST_AUTH_INVALID', 'Invalid OAuth refresh response', {
       phase: 'preflight',
     });
-  const previous = privateJson(auth.credentialFile);
-  writePrivateJson(auth.credentialFile, {
-    ...previous,
+  // A refresh belongs to the file and profile that requested it. A local
+  // account change while waiting for the network takes precedence.
+  if (!isDeepStrictEqual(readCredential(auth.profile), snapshot))
+    throw failure(
+      'REST_AUTH_CHANGED',
+      'Figma credentials changed during refresh. Check the selected account before retrying.',
+      { phase: 'preflight' },
+    );
+  const next = {
+    ...saved,
     accessToken: value.access_token,
-    refreshToken: value.refresh_token || previous.refreshToken,
+    refreshToken: value.refresh_token || saved.refreshToken,
     expiresAt: new Date(Date.now() + value.expires_in * 1000).toISOString(),
-  });
+  };
+  // Only the credential file belongs to this update, never its parent.
+  writePrivateFile(auth.credentialFile, JSON.stringify(next) + '\n');
 }
-async function verifyCredentials(send, profile) {
-  let auth = credentials(profile);
+async function verifyCredentials(send, snapshot) {
+  let { auth } = snapshot;
   if (!auth.token)
     throw failure(
       'REST_AUTH_REQUIRED',
       'Figma ' +
-        profile +
+        auth.profile +
         ' API connection is not configured; this service needs its own authorized credential',
       { phase: 'preflight' },
     );
@@ -169,8 +181,8 @@ async function verifyCredentials(send, profile) {
     auth.expiresAt &&
     Date.now() + 30000 >= Date.parse(auth.expiresAt)
   ) {
-    await refreshCredential(auth, send);
-    auth = credentials(profile);
+    await refreshCredential(snapshot, send);
+    auth = credentials(auth.profile);
   }
   const fingerprint = crypto
     .createHash('sha256')

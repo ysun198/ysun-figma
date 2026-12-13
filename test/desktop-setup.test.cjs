@@ -7,7 +7,11 @@ const {
   readRegistration,
   registerDesktopPlugins,
 } = require('../src/host/desktop-registration.cjs');
-const { profileInfo, profiles } = require('../src/host/native-profiles.cjs');
+const {
+  profileInfo,
+  installPlugin,
+  pluginInstalled,
+} = require('../src/host/native-profiles.cjs');
 const {
   inspectApp,
   installDesktopApp,
@@ -17,23 +21,15 @@ const {
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'figma-desktop-setup-'));
   const previous = process.env.FIGMA_PLUGIN_STATE_DIR;
-  process.env.FIGMA_PLUGIN_STATE_DIR = path.join(root, 'state');
+  const state = path.join(root, 'state');
+  process.env.FIGMA_PLUGIN_STATE_DIR = state;
   const home = path.join(root, 'home');
-  for (const name of Object.keys(profiles)) {
-    const p = profileInfo(name);
-    fs.mkdirSync(path.dirname(p.manifestPath), { recursive: true });
-    fs.writeFileSync(
-      p.manifestPath,
-      JSON.stringify({ id: p.pluginId, main: 'code.js', ui: 'ui.html' }),
-    );
-    fs.writeFileSync(path.join(path.dirname(p.manifestPath), 'code.js'), '');
-    fs.writeFileSync(path.join(path.dirname(p.manifestPath), 'ui.html'), '');
-  }
   t.after(() => {
     if (previous === undefined) delete process.env.FIGMA_PLUGIN_STATE_DIR;
     else process.env.FIGMA_PLUGIN_STATE_DIR = previous;
     fs.rmSync(root, { recursive: true, force: true });
   });
+  installPlugin(require('../scripts/build.cjs').output);
   const file = path.join(
     home,
     'Library/Application Support/Figma/settings.json',
@@ -42,7 +38,7 @@ function fixture(t) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(settings));
   }
-  return { root, home, file, write };
+  return { root, state, home, file, write };
 }
 
 test('first registration preserves foreign plugins and settings, retains an exact private backup and is idempotent', async (t) => {
@@ -89,6 +85,75 @@ test('first registration preserves foreign plugins and settings, retains an exac
     null,
   );
   assert(fs.readFileSync(f.file).equals(after));
+});
+
+test('registration only accepts the shipped entrypoints for each profile before changing settings', (t) => {
+  const f = fixture(t);
+  f.write({ localFileExtensions: [], privateSetting: 42 });
+  const before = fs.readFileSync(f.file);
+  for (const profile of ['default', 'dev', 'widget']) {
+    const { manifestPath } = profileInfo(profile);
+    const original = fs.readFileSync(manifestPath);
+    const manifest = JSON.parse(original);
+    for (const change of [{ main: manifest.ui }, { ui: manifest.main }]) {
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({ ...manifest, ...change }),
+      );
+      assert.throws(
+        () => readRegistration({ home: f.home }),
+        /desktop_native_manifest_invalid/,
+      );
+    }
+    fs.writeFileSync(manifestPath, original);
+  }
+  assert.equal(readRegistration({ home: f.home }).changes.length, 3);
+  assert.deepEqual(fs.readFileSync(f.file), before);
+});
+
+test('installation and registration agree on linked entrypoints and preserve the external files', (t) => {
+  const { root, state, home } = fixture(t);
+  const built = require('../scripts/build.cjs').output;
+  for (const file of [
+    'plugin/plugin-runtime.js',
+    'dev/ui.html',
+    'widget/manifest.json',
+  ]) {
+    const target = path.join(state, file);
+    const outside = path.join(root, path.basename(file));
+    fs.copyFileSync(target, outside);
+    fs.chmodSync(outside, 0o644);
+    const before = fs.readFileSync(outside);
+    fs.unlinkSync(target);
+    fs.symlinkSync(outside, target);
+    assert.throws(() => pluginInstalled(built), /regular native plugin file/);
+    assert.throws(
+      () => readRegistration({ home }),
+      /regular native plugin file/,
+    );
+    assert.throws(() => installPlugin(built), /regular native plugin file/);
+    assert.equal(fs.statSync(outside).mode & 0o777, 0o644);
+    assert.deepEqual(fs.readFileSync(outside), before);
+    assert.equal(fs.readlinkSync(target), outside);
+    fs.unlinkSync(target);
+    installPlugin(built);
+    assert(pluginInstalled(built));
+  }
+});
+
+test('repairing permissions replaces only the managed copy and leaves sibling links unchanged', (t) => {
+  const { root, state } = fixture(t);
+  const source = require('../scripts/build.cjs').output;
+  const file = path.join(state, 'dev/code.js'),
+    copy = path.join(root, 'saved-code.js');
+  fs.chmodSync(file, 0o644);
+  fs.linkSync(file, copy);
+  assert.equal(pluginInstalled(source), false);
+  installPlugin(source);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(copy).mode & 0o777, 0o644);
+  assert.deepEqual(fs.readFileSync(file), fs.readFileSync(copy));
+  assert(pluginInstalled(source));
 });
 
 test('obsolete owned registrations are replaced without keeping duplicate plugin IDs or touching foreign file metadata', async (t) => {
@@ -343,7 +408,7 @@ test('an interrupted archive resumes its actual downloaded bytes without replaci
     installDesktopApp(f.app, { execute, home: f.home, arch: 'arm64' }),
   );
   const archive = path.join(
-    process.env.FIGMA_PLUGIN_STATE_DIR,
+    f.state,
     'desktop/downloads/Figma-mac-arm-126.11.8.zip',
   );
   assert.equal(fs.statSync(archive).size, 4096);
@@ -458,10 +523,7 @@ test('backup references survive session replacement and stale session migration'
 });
 test('a retained archive uses the HTTP status and curl exit code for resume decisions', async (t) => {
   const f = downloadFixture(t),
-    directory = path.join(
-      process.env.FIGMA_PLUGIN_STATE_DIR,
-      'desktop/downloads',
-    );
+    directory = path.join(f.state, 'desktop/downloads');
   fs.mkdirSync(directory, { recursive: true });
   const file = path.join(directory, 'Figma-mac-arm-126.11.8.zip');
   async function attempt(code, stdout, stderr) {
