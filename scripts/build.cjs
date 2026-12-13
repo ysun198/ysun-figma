@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { publicEntries } = require('../src/host/installation.cjs');
+const { relayPort, profiles } = require('../src/host/native-profiles.cjs');
 const root = path.join(__dirname, '..');
 const output = path.join(root, 'build/plugin');
 
@@ -19,7 +20,7 @@ function bundleQueries(directory) {
   });
   return (
     outputFiles[0].text +
-    '\nconst createDesignQueries = YSUN_NATIVE_QUERIES.createDesignQueries;\n'
+    '\nconst { createDesignQueries, nativeObservation, ancestry, nodeIndex } = YSUN_NATIVE_QUERIES;\n'
   );
 }
 
@@ -27,9 +28,10 @@ function generatedFiles(directory = root) {
   const pkg = JSON.parse(fs.readFileSync(path.join(directory, 'package.json')));
   const nativeSource = [
     'shared/core.js',
-    'figma/observation.js',
     'figma/design-queries.js',
     'figma/script-runtime.js',
+    'figma/edit.js',
+    'figma/compose.js',
     'figma/widget-runtime.js',
     'figma/dev-runtime.js',
     'figma/native-runtime.js',
@@ -46,20 +48,21 @@ function generatedFiles(directory = root) {
   );
   if (template.split('<!-- BRIDGE_SCRIPT -->').length !== 2)
     throw new Error('UI must contain one build insertion point');
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(directory, 'manifest.json')),
+  );
   const ui = template.replace(
     '<!-- BRIDGE_SCRIPT -->',
     () =>
       '<script>\n' +
+      `const relayOrigin = 'http://localhost:${relayPort(manifest)}';\n` +
       fs.readFileSync(path.join(directory, 'src/figma/ui.js'), 'utf8') +
       '\n</script>',
-  );
-  const manifest = JSON.parse(
-    fs.readFileSync(path.join(directory, 'manifest.json')),
   );
   const devManifest = {
     ...manifest,
     name: 'ysun figma · Dev API',
-    id: '1700203379527851322',
+    id: profiles.dev.pluginId,
     main: 'code.js',
     editorType: ['figma', 'dev'],
     capabilities: ['inspect', 'codegen', 'textreview'],
@@ -71,7 +74,7 @@ function generatedFiles(directory = root) {
   const widgetManifest = {
     ...manifest,
     name: 'ysun figma · Widget API',
-    id: '1700202761156255033',
+    id: profiles.widget.pluginId,
     main: 'code.js',
     editorType: ['figma', 'figjam'],
     containsWidget: true,

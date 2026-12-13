@@ -1,6 +1,4 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 
@@ -51,10 +49,7 @@ function ui(handler, globals = {}) {
     },
     ...globals,
   });
-  vm.runInContext(
-    fs.readFileSync(path.join(__dirname, '../src/figma/ui.js'), 'utf8'),
-    context,
-  );
+  vm.runInContext(require('./helpers/ui.cjs').script, context);
   vm.runInContext(
     'direct.token="fixture-token";direct.context={fileName:"fixture"};',
     context,
@@ -65,6 +60,61 @@ const response = (value = {}, status = 200) => ({
   ok: status >= 200 && status < 300,
   status,
   json: async () => value,
+});
+
+test('native pairing waits for READY and an actual restoration, never competing with a valid saved grant', async () => {
+  for (const status of [200, 401, 409]) {
+    const pending = Promise.withResolvers();
+    const f = ui(async (url) => {
+      if (url.endsWith('/resume')) return pending.promise;
+      if (url.endsWith('/pair'))
+        return response({
+          token: 'new',
+          grantToken: 'new-grant',
+          protocolVersion: 3,
+          recovery: { active: [], unresolved: [] },
+        });
+      throw Error('Unexpected request to ' + url);
+    });
+    vm.runInContext(
+      'direct.token="";direct.context=null;startPolling=()=>{};',
+      f.context,
+    );
+    const send = (message) =>
+      f.context.onmessage({
+        source: f.context.parent,
+        data: { pluginMessage: message },
+      });
+    send({ type: 'CONTEXT', pluginId: 'test' });
+    const api = f.context.__ysunFigmaLifecycle;
+    assert.equal(api.identity().pluginId, null);
+    send({
+      type: 'READY',
+      pluginId: 'test',
+      protocolVersion: 3,
+      connection: { clientId: 'saved', grantToken: 'grant' },
+    });
+    const pairing = api.pair('a'.repeat(32));
+    assert.deepEqual(
+      f.requests.map((x) => new URL(x.url).pathname),
+      ['/v1/resume'],
+    );
+    pending.resolve(
+      status === 200
+        ? response({
+            token: 'saved',
+            protocolVersion: 3,
+            recovery: { active: [], unresolved: [] },
+          })
+        : response({ error: 'grant refused' }, status),
+    );
+    if (status === 409) await assert.rejects(pairing, /grant refused/);
+    else assert.equal(await pairing, true);
+    assert.equal(
+      f.requests.filter((r) => r.url.endsWith('/pair')).length,
+      status === 401 ? 1 : 0,
+    );
+  }
 });
 
 test('a temporary poll outage resumes without a click or a second native write', async () => {

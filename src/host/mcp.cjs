@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Small stdio MCP server: newline JSON-RPC, no external runtime dependencies.
 const path = require('node:path');
-const crypto = require('node:crypto');
+const { prepareNative, bindNative } = require('./native-request.cjs');
+const { matchingClients } = require('./targets.cjs');
 const { ensureCompanion } = require('./companion.cjs');
 const { bridgeStateDirectory } = require('./state.cjs');
 const { DESKTOP_SETUP_TIMEOUT_MS } = require('./desktop-app.cjs');
@@ -13,9 +14,14 @@ const {
   readExport,
 } = require('./artifact-client.cjs');
 const terminal = new Set(['succeeded', 'failed', 'outcome_unknown']);
-const { resolveTarget, parseFigmaUrl } = require('./targets.cjs');
 const version = require('../../package.json').version;
-const { queries, tools, validate, toolError } = require('./mcp-contract.cjs');
+const {
+  tools,
+  validate,
+  toolError,
+  receiptAdvice,
+  editReceipt,
+} = require('./mcp-contract.cjs');
 const images = Symbol('inline MCP image content');
 async function withPreviews(connection, record, signal, explicit = false) {
   if (record.job.status !== 'succeeded') return record;
@@ -51,6 +57,23 @@ async function deliverResult(
   record,
   { signal, outputDirectory, includePreviews = true, explicit = false } = {},
 ) {
+  if (record.job.archived) {
+    record.next =
+      'Original outcome retained. The result and exports have expired. Inspect the exact nodes before any further changes. Do not replay the write.';
+    if (outputDirectory)
+      throw Object.assign(
+        new Error('Archived exports are no longer available.'),
+        { code: 'FIGMA_RECEIPT_ARCHIVED', phase: 'receipt', receipt: record },
+      );
+    return record;
+  }
+  if (!terminal.has(record.job.status)) {
+    record.next =
+      'Already accepted. Wait with figma_job(operationId="' +
+      record.job.id +
+      '", waitMs=20000) before using the result. Do not resubmit.';
+    return record;
+  }
   try {
     if (outputDirectory)
       record.exportedFiles = await saveExports(
@@ -70,8 +93,15 @@ async function deliverResult(
   }
 }
 function compactSuccess(record) {
-  if (record.job.status !== 'succeeded') return record;
+  if (record.job.archived || record.job.status !== 'succeeded') return record;
   const { id, status, target, result } = record.job;
+  if (record.job.kind === 'edit') {
+    const { targeting, ...summary } = record;
+    return {
+      ...summary,
+      job: { ...editReceipt(record.job), result },
+    };
+  }
   const details = { ...result };
   for (const key of ['operationId', 'editorType', 'apiVersion', 'elapsedMs'])
     delete details[key];
@@ -138,7 +168,7 @@ async function callCommunity(name, input, { connection, request, signal }) {
 async function callStatus(name, input, { connection, request, signal }) {
   return {
     updates: require('./updates.cjs').updateStatus(version),
-    ...(Object.keys(input).length === 0 && connection.status
+    ...(Object.keys(input).length === 0 && connection.status?.jobs
       ? connection.status
       : await request(
           '/v1/status?' + new URLSearchParams({ summary: '1', ...input }),
@@ -197,6 +227,8 @@ async function callReceipt(name, input, { connection, request, signal }) {
     const record = await request(
       `/v1/jobs/${input.operationId}?wait=${input.waitMs || 0}`,
     );
+    const next = receiptAdvice(record.job);
+    if (next) record.next = next;
     return await deliverResult(connection, record, {
       signal,
       outputDirectory: input.outputDirectory,
@@ -209,33 +241,6 @@ async function callReceipt(name, input, { connection, request, signal }) {
   }
 }
 
-function validateTargetOptions(name, input) {
-  if (
-    (name !== 'figma_navigate' &&
-      [input.nodeId, input.nodeIds, input.pageId].filter(Boolean).length > 1) ||
-    (input.rootId && (input.pageId || input.nodeId)) ||
-    (input.nodeId && input.parentId) ||
-    (input.scope === 'file' && (input.rootId || input.pageId || input.nodeId))
-  )
-    throw new Error('choose one node/root targeting option');
-}
-function validateAssetInput(input) {
-  const count = Object.keys(input.assetPaths).length;
-  if (!count || count > 20) throw new Error('Choose 1–20 assetPaths');
-  const target =
-    input.nodeId || (input.figmaUrl && parseFigmaUrl(input.figmaUrl).nodeId);
-  if (input.fillIndex !== undefined && (!target || input.replaceAllFills))
-    throw new Error(
-      'fillIndex requires a target and cannot be combined with replaceAllFills',
-    );
-  if (
-    target &&
-    ['x', 'y', 'width', 'height'].some((key) => input[key] !== undefined)
-  )
-    throw new Error(
-      'An image-fill replacement preserves node position and size; omit x, y, width and height',
-    );
-}
 function validateToolInput(name, input) {
   if (
     name === 'figma_file' &&
@@ -245,8 +250,6 @@ function validateToolInput(name, input) {
     )
   )
     throw new Error('Desktop file status accepts only an optional fileKey');
-  validateTargetOptions(name, input);
-  if (name === 'figma_upload_assets') validateAssetInput(input);
   if (
     name === 'figma_status' &&
     input.scope === 'all' &&
@@ -256,112 +259,102 @@ function validateToolInput(name, input) {
   if (name === 'figma_community')
     require('./community.cjs').validateResearch(input);
 }
-function nativeTarget(name, input, state) {
-  const selected = resolveTarget(input, state.clients);
-  if (
-    state.clients.find((client) => client.id === selected.clientId)
-      ?.needsPluginUpdate
-  )
-    throw new Error(
-      'The native plugin is outdated; reconnect it before submitting an operation',
-    );
-  if (
-    selected.nodeId &&
-    (name === 'figma_navigate'
-      ? input.nodeIds
-      : input.pageId || input.rootId || input.nodeIds || input.scope === 'file')
-  )
-    throw new Error('choose one node/root targeting option');
-  return selected;
-}
-function nativeJob(name, input, selected, assets) {
-  const query = queries[name];
-  const source = query
-    ? query === 'snapshot'
-      ? 'return await bridge.observe(args);'
-      : `return await bridge.query('${query}', args);`
-    : input.source;
-  const {
-    clientId,
-    fileKey,
-    fileName,
-    figmaUrl,
-    operationId,
-    waitMs,
-    assetPaths,
-    outputDirectory,
-    ...queryArgs
-  } = input;
-  const readOnly =
-    (!!query && name !== 'figma_upload_assets') ||
-    (name === 'figma_run' && input.readOnly === true);
-  return {
-    readOnly,
-    body: {
-      kind: 'exec',
-      operationId: ['figma_run', 'figma_navigate'].includes(name)
-        ? input.operationId
-        : readOnly
-          ? crypto.randomUUID()
-          : input.operationId,
-      target: selected.target,
-      source,
-      assets,
-      args: query
-        ? {
-            ...queryArgs,
-            assetNames: Object.keys(assets),
-            nodeId: selected.nodeId,
-            rootId:
-              input.rootId ||
-              ([
-                'figma_find_nodes',
-                'figma_components',
-                'figma_design_system',
-              ].includes(name)
-                ? selected.nodeId
-                : undefined),
-          }
-        : input.args,
-      options: {
-        readOnly,
-        commitUndo: !readOnly && input.commitUndo !== false,
-        ...(name === 'figma_snapshot' ? { snapshot: true } : {}),
-        ...(input.ifUnchanged ? { ifUnchanged: input.ifUnchanged } : {}),
-        ...(name === 'figma_run' && input.rootId
-          ? { rootId: input.rootId }
-          : {}),
-      },
-    },
-  };
+async function resolveNative(prepared, input, clients, request) {
+  // An explicit pin never follows a reconnect. A bare link can open its own
+  // exact file, following the same coalesced Desktop path as figma_file.
+  if (prepared.kind === 'edit' && input.figmaUrl) {
+    const active = matchingClients(prepared.selector, clients);
+    if (
+      !active.length ||
+      (active.length === 1 && active[0].needsPluginUpdate)
+    ) {
+      const { callFile, fileRequest } = require('./file-tools.cjs');
+      const { target } = await callFile(
+        fileRequest({ action: 'open', figmaUrl: input.figmaUrl }),
+        { request },
+      );
+      if (
+        !target ||
+        target.fileKey !== prepared.selector.fileKey ||
+        target.nodeId !== prepared.placement.rootId
+      )
+        throw Object.assign(new Error('Could not pin the linked layer.'), {
+          code: 'FIGMA_TARGET_CHANGED',
+        });
+      const status = await request('/v1/status?summary=1&clientsOnly=1');
+      return bindNative({ ...prepared, selector: target }, status.clients);
+    }
+  }
+  return bindNative(prepared, clients);
 }
 
-async function callNative(name, input, { connection, request, signal }) {
+async function submitAndWait(body, waitMs, request, signal) {
+  let accepted;
+  const deadline = Date.now() + waitMs;
+  const wait = (id, ms) =>
+    request(`/v1/jobs/${id}?wait=${ms}`, { timeoutMs: ms + 2000 });
+  try {
+    accepted = await submitOperation(request, '/v1/jobs', body);
+    const { job } = accepted;
+    if (!waitMs || terminal.has(job.status)) return accepted;
+    return await wait(job.id, waitMs);
+  } catch (error) {
+    if (accepted) error.receipt = accepted;
+    // A typed edit has a fresh, locally generated ID. A lost POST or polling
+    // reply can be resolved by reading that ID. Never reissue the mutation.
+    if (
+      body.kind === 'edit' &&
+      error.phase !== 'preflight' &&
+      !signal?.aborted
+    ) {
+      const lookup = await wait(
+        body.operationId,
+        Math.max(0, deadline - Date.now()),
+      ).catch(() => null);
+      if (lookup?.job?.id === body.operationId)
+        return { ...lookup, recovered: true };
+    }
+    throw error;
+  }
+}
+
+async function callNative(
+  name,
+  input,
+  { prepared, connection, request, signal },
+) {
   let phase = 'preflight',
     receipt,
     submittedId;
   try {
     signal?.throwIfAborted();
     // The health check already read this status; submit rechecks exact identity.
-    const selected = nativeTarget(name, input, connection.status);
-    const assets = await uploadAssets(connection, input.assetPaths, signal);
+    const { body, targeting } = await resolveNative(
+      prepared,
+      input,
+      connection.status.clients,
+      request,
+    );
+    body.assets = await uploadAssets(connection, input.assetPaths, signal);
     // Asset bytes are content-addressed; the same request keeps its digest
     // across upload retries. The operation id is recorded before submission.
-    const { readOnly, body } = nativeJob(name, input, selected, assets);
     signal?.throwIfAborted();
     phase = 'submitted';
     submittedId = body.operationId;
-    const { job } = await submitOperation(request, '/v1/jobs', body);
-    const waitMs = input.waitMs ?? 20000;
-    receipt = { job };
-    const result =
-      waitMs && !terminal.has(job.status)
-        ? await request(`/v1/jobs/${job.id}?wait=${waitMs}`, {
-            timeoutMs: waitMs + 2000,
-          })
-        : { job };
+    const result = await submitAndWait(
+      body,
+      input.waitMs ?? 20000,
+      request,
+      signal,
+    );
     receipt = result;
-    result.targeting = { ...selected.targeting, ...result.job.target };
+    result.targeting = {
+      ...targeting,
+      ...result.job.target,
+      ...(result.job.options?.rootId
+        ? { rootId: result.job.options.rootId }
+        : {}),
+    };
     if (['failed', 'outcome_unknown'].includes(result.job.status)) {
       phase = result.job.result?.precondition ? 'precondition' : 'execution';
       const error = new Error(
@@ -372,7 +365,7 @@ async function callNative(name, input, { connection, request, signal }) {
       throw error;
     }
     result.safeToRetryWithoutCanvasRead =
-      readOnly || result.job.status === 'failed';
+      body.options.readOnly || result.job.status === 'failed';
     return compactSuccess(
       await deliverResult(connection, result, {
         signal,
@@ -422,13 +415,14 @@ async function callTool(name, input, signal) {
     validate(input, definition.inputSchema);
     if (name === 'figma_api') {
       const tool = tools.find((entry) => entry.name === input.query?.trim());
-      return { version, ...readAPIReference(input), ...(tool ? { tool } : {}) };
+      return { version, ...readAPIReference(input, tool) };
     }
     if (name === 'figma_rest' && input.action !== 'request')
       return restMetadata(input);
     if (name === 'figma_file')
       input = require('./file-tools.cjs').fileRequest(input);
     validateToolInput(name, input);
+    const prepared = connectedTools[name] ? null : prepareNative(name, input);
     const connection = await ensureCompanion();
     const request = (route, options) =>
       bridgeRequest(connection, route, { ...options, signal });
@@ -439,6 +433,7 @@ async function callTool(name, input, signal) {
         timeoutMs: DESKTOP_SETUP_TIMEOUT_MS,
       });
     return await (connectedTools[name] || callNative)(name, input, {
+      prepared,
       connection,
       request,
       launchDesktop,

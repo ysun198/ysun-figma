@@ -64,18 +64,23 @@ function startNativePlugin(widgetNodeId) {
     executing = true;
     awaitingReceipt = message.requestId;
     try {
-      if (message.kind !== 'exec')
-        throw new Error('Only native scripts are supported.');
+      if (message.kind !== 'exec' && message.kind !== 'edit')
+        throw new Error('Unknown native operation.');
+      // One plugin instance serves many callers. A script's traversal option
+      // must not change which nodes the next job can resolve.
+      figma.skipInvisibleInstanceChildren = figma.editorType === 'dev';
       figma.ui.postMessage({
         type: 'APPLYING',
         requestId: message.requestId,
       });
-      const result = await executeScript(
-        message.source,
-        message.args,
-        message.assets,
-        { ...message.options, documentId, documentRevision },
-      );
+      const result =
+        message.kind === 'edit'
+          ? await executeEdit(message.options.rootId, message.args)
+          : await executeScript(message.source, message.args, message.assets, {
+              ...message.options,
+              documentId,
+              documentRevision,
+            });
       // Reads can load additional pages. Observe those too, so manual edits
       // invalidate their previews without changing the user's active page.
       for (const page of figma.root.children) {
@@ -88,7 +93,12 @@ function startNativePlugin(widgetNodeId) {
           /* Unloaded pages remain lazy. */
         }
       }
-      if (message.options?.readOnly !== true) documentRevision++;
+      if (
+        message.kind === 'edit'
+          ? result.value.changed.length
+          : message.options?.readOnly !== true
+      )
+        documentRevision++;
       figma.ui.postMessage({
         type: 'APPLIED',
         requestId: message.requestId,

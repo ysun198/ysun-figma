@@ -28,7 +28,7 @@ const PROTOCOL_VERSION = BRIDGE_PROTOCOL_VERSION;
 const GRANT_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const PACKAGE_VERSION = require('../../package.json').version;
 const DEFAULT_HOST = '127.0.0.1';
-const DEFAULT_PORT = 38491;
+const DEFAULT_PORT = require('./native-profiles.cjs').relayPort();
 const CLIENT_LEASE_MS = 45_000;
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const PAIRING_TTL_MS = 5 * 60 * 1000;
@@ -115,6 +115,11 @@ function summarizeStatus(
       status: j.status,
       target: j.target,
       createdAt: j.createdAt,
+      startedAt: j.startedAt,
+      ...(j.status === 'queued' ? { expiresAt: j.expiresAt } : {}),
+      ...(j.options
+        ? { readOnly: j.options.readOnly, rootId: j.options.rootId }
+        : {}),
       finishedAt: j.finishedAt,
       reconciledAt: j.reconciledAt,
       error: typeof j.error === 'string' ? j.error.slice(0, 280) : j.error,
@@ -265,7 +270,8 @@ function createBridgeServer(options = {}) {
         if (grant.expiresAt > now()) grants.set(grant.client.id, grant);
     }
   }
-  let nextAssetCleanup = 0,
+  let nextCleanup = 0,
+    nextAssetCleanup = 0,
     cleanupTimer;
   const activeClients = () =>
     [...clients.values()].filter((client) => clientStatus(client).connected);
@@ -294,6 +300,7 @@ function createBridgeServer(options = {}) {
       if (now() >= client.expiresAt) clients.delete(id);
       else next = Math.min(next, client.expiresAt);
     clearTimeout(cleanupTimer);
+    nextCleanup = next;
     if (Number.isFinite(next))
       cleanupTimer = setTimeout(maintain, Math.max(1, next - now())).unref();
   }
@@ -305,16 +312,16 @@ function createBridgeServer(options = {}) {
       cleanupTimer = setTimeout(maintain, 60000).unref();
     }
   }
-  function waitForValue(read, timeoutMs, res) {
-    const initial = read();
-    if (initial !== NO_VALUE) return Promise.resolve(initial);
+  // Call immediately after the initial synchronous read. There is no await
+  // between checking the ledger and subscribing, including on disconnect.
+  function waitForChange(event, read, timeoutMs, res) {
     return new Promise((resolve, reject) => {
       let complete = false;
       const finish = (value, error) => {
         if (complete) return;
         complete = true;
         clearTimeout(timer);
-        changes.off('change', check);
+        changes.off(event, check);
         res.off('close', disconnected);
         if (error) reject(error);
         else resolve(value);
@@ -330,8 +337,7 @@ function createBridgeServer(options = {}) {
       const disconnected = () => finish(NO_VALUE);
       const timer = setTimeout(() => finish(NO_VALUE), timeoutMs);
       res.on('close', disconnected);
-      changes.on('change', check);
-      check();
+      changes.on(event, check);
     });
   }
   function send(res, status, body) {
@@ -578,17 +584,24 @@ function createBridgeServer(options = {}) {
       clients: catalog.decorate(
         activeClients().map((client) => clientStatus(client)),
       ),
-      ...(url.searchParams.get('summary') === '1'
-        ? { jobs: execution.unresolved(), jobCounts: execution.counts() }
-        : { jobs: execution.list().map((job) => execution.get(job.id)) }),
     };
-    if (url.searchParams.get('summary') !== '1') return send(res, 200, state);
+    if (url.searchParams.get('clientsOnly') === '1')
+      return send(res, 200, state);
+    if (url.searchParams.get('summary') !== '1')
+      return send(res, 200, {
+        ...state,
+        jobs: execution.list(),
+      });
     try {
       return send(
         res,
         200,
         summarizeStatus(
-          state,
+          {
+            ...state,
+            jobs: execution.unresolved(),
+            jobCounts: execution.counts(),
+          },
           Object.fromEntries(
             ['scope', 'clientId', 'fileKey']
               .filter((key) => url.searchParams.has(key))
@@ -601,22 +614,30 @@ function createBridgeServer(options = {}) {
     }
   }
 
+  function listFiles(fileKey) {
+    return fileList(
+      {
+        version: PACKAGE_VERSION,
+        clients: catalog.decorate(
+          activeClients().map((client) => clientStatus(client)),
+        ),
+        jobs: execution.active(),
+      },
+      catalog.view(fileKey),
+    );
+  }
   async function filesRoute({ res, url, requireAdmin }) {
     requireAdmin();
-    const fileKey = url.searchParams.get('fileKey');
+    return send(res, 200, listFiles(url.searchParams.get('fileKey')));
+  }
+  async function openRoute({ req, res }) {
+    const input = await readJson(req);
+    const result = await desktop.connect(input, true);
+    // Keep the original Widget receipt independent of optional catalog reads.
     return send(
       res,
       200,
-      fileList(
-        {
-          version: PACKAGE_VERSION,
-          clients: catalog.decorate(
-            activeClients().map((client) => clientStatus(client)),
-          ),
-          jobs: execution.active(),
-        },
-        catalog.view(fileKey),
-      ),
+      result.job ? result : { ...result, ...listFiles(input.fileKey) },
     );
   }
 
@@ -813,15 +834,14 @@ function createBridgeServer(options = {}) {
       0,
       Math.min(25000, Number(url.searchParams.get('wait') || 0) || 0),
     );
-    const job = await waitForValue(
-      () => {
-        if (sessions.get(supplied) !== session)
-          throw problem(401, 'session was rotated');
-        return claimNextJob(client);
-      },
-      waitMs,
-      res,
-    );
+    const claim = () => {
+      if (sessions.get(supplied) !== session)
+        throw problem(401, 'session was rotated');
+      return claimNextJob(client);
+    };
+    let job = claim();
+    if (job === NO_VALUE && waitMs)
+      job = await waitForChange('change', claim, waitMs, res);
     client.lastSeenAt = now();
     return job === NO_VALUE ? send(res, 204) : send(res, 200, { job });
   }
@@ -829,6 +849,29 @@ function createBridgeServer(options = {}) {
   function nativePayload(body) {
     const { source, args = {}, assets = {} } = body;
     try {
+      if (body.kind === 'edit') {
+        const { validate, editArguments } = require('./mcp-contract.cjs');
+        validate(args, editArguments);
+        if (
+          !body.target?.fileKey ||
+          !body.options?.rootId ||
+          source ||
+          Object.keys(assets).length
+        )
+          throw new Error(
+            'A layer edit requires an exact file and node without a script or assets',
+          );
+        return {
+          source: null,
+          args,
+          assets: {},
+          options: {
+            rootId: body.options.rootId,
+            readOnly: false,
+            commitUndo: true,
+          },
+        };
+      }
       if (
         typeof source !== 'string' ||
         !source.trim() ||
@@ -855,7 +898,7 @@ function createBridgeServer(options = {}) {
         if (inputBytes > 32 * 1024 * 1024)
           throw new Error('assets exceed 32 MiB total');
       }
-      return { source, args, assets };
+      return { source, args, assets, options: body.options };
     } catch (error) {
       throw problem(400, formatBridgeError(error));
     }
@@ -865,9 +908,9 @@ function createBridgeServer(options = {}) {
     requireAdmin();
     const body = await readJson(req);
     const kind = body.kind || 'exec';
-    if (kind !== 'exec')
-      throw problem(400, 'only native exec jobs are supported');
-    const { source, args, assets } = nativePayload(body);
+    if (kind !== 'exec' && kind !== 'edit')
+      throw problem(400, 'unknown native operation');
+    const payload = nativePayload(body);
     const id = body.operationId;
     if (!/^[A-Za-z0-9_-]{8,100}$/.test(id))
       throw problem(400, 'invalid operationId');
@@ -883,19 +926,12 @@ function createBridgeServer(options = {}) {
       ...body.target,
       id: body.target.clientId,
     });
-    if (!execution.get(id) && desktop.recovering(expected))
-      throw problem(
-        503,
-        'Native connection recovery is in progress; no operation was submitted',
-      );
     const { job, created } = execution.submit(
       {
         id,
-        source,
-        args,
-        assets,
+        kind,
+        ...payload,
         target: expected,
-        options: body.options,
         expiresInMs: body.expiresInMs,
       },
       catalog.decorate(activeClients().map((client) => clientStatus(client))),
@@ -937,15 +973,9 @@ function createBridgeServer(options = {}) {
       0,
       Math.min(30000, Number(url.searchParams.get('wait') || 0) || 0),
     );
-    if (waitMs && !TERMINAL_STATES.has(job.status))
-      await waitForValue(
-        () =>
-          TERMINAL_STATES.has(execution.get(job.id, { result: false }).status)
-            ? true
-            : NO_VALUE,
-        waitMs,
-        res,
-      );
+    if (!waitMs || TERMINAL_STATES.has(job.status))
+      return send(res, 200, { job });
+    await waitForChange('terminal:' + job.id, () => true, waitMs, res);
     return send(res, 200, { job: execution.get(job.id) });
   }
 
@@ -980,6 +1010,12 @@ function createBridgeServer(options = {}) {
       path: '/v1/desktop',
       admit: true,
       handle: desktopAction('launch'),
+    },
+    {
+      method: 'POST',
+      path: '/v1/desktop/open',
+      admit: true,
+      handle: openRoute,
     },
     {
       method: 'POST',
@@ -1067,7 +1103,7 @@ function createBridgeServer(options = {}) {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
     }
     if (req.method === 'OPTIONS') return send(res, 204);
-    cleanup();
+    if (now() >= nextCleanup) cleanup();
     if (!req.url.startsWith('/') || req.url.startsWith('//'))
       throw problem(400, 'invalid request target');
     const url = new URL(req.url, `http://${host}:${boundPort}`);
@@ -1141,8 +1177,22 @@ function createBridgeServer(options = {}) {
         execution = createExecution({
           databasePath: options.databasePath,
           now,
-          onChange() {
-            nextAssetCleanup = 0;
+          admit(target) {
+            if (desktop.recovering(target))
+              throw Object.assign(
+                problem(
+                  503,
+                  'Native connection recovery is in progress; no operation was submitted',
+                ),
+                { phase: 'preflight' },
+              );
+          },
+          onChange(updated) {
+            // Receipt waiters only need their own durable terminal transition.
+            // Native claimers still observe file-wide barriers and lifecycle changes.
+            for (const job of updated)
+              if (!job.archived && TERMINAL_STATES.has(job.status))
+                changes.emit('terminal:' + job.id);
             notifyChange();
           },
           onError: options.onError,

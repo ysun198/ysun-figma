@@ -1,5 +1,4 @@
 const byId = (id) => document.getElementById(id);
-const relayOrigin = 'http://localhost:38491';
 const newClientId = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, '0'),
@@ -602,11 +601,21 @@ Object.defineProperty(globalThis, '__ysunFigmaLifecycle', {
       if (
         typeof code !== 'string' ||
         !/^\w{32}$/.test(code) ||
-        direct.token ||
-        direct.pending
+        !direct.context ||
+        direct.closed ||
+        direct.revoking
       )
         throw new Error('Invalid native lifecycle pairing');
-      await pair(code);
+      // READY starts restoration synchronously. An existing grant belongs
+      // to that operation until restored or explicitly rejected.
+      if (direct.recovering) {
+        try {
+          await direct.recovering;
+        } catch (error) {
+          if (direct.grantToken) throw error;
+        }
+      }
+      if (!direct.token && !direct.grantToken) await pair(code);
       return !!direct.token;
     },
     closeIdle: () => {
@@ -683,7 +692,8 @@ onmessage = (event) => {
       post({ type: 'SHOW_UI' });
     }
   }
-  if (message.type === 'CONTEXT') {
+  // READY carries the current context after native storage has been read.
+  if (message.type === 'CONTEXT' && direct.context) {
     const previous = JSON.stringify(direct.context);
     updateContext(message);
     if (previous !== JSON.stringify(direct.context)) void heartbeat();

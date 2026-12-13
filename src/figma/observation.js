@@ -1,5 +1,10 @@
 // Native, field-level observations for conditional edits. No locks or persistent state.
-/* exported nativeObservation */
+const { localIndex, nodeIndex } = require('./queries/resources.js');
+function ancestry(node) {
+  const ids = [];
+  for (let parent = node; parent; parent = parent.parent) ids.push(parent.id);
+  return ids;
+}
 function nativeObservation(figma) {
   function normalize(value) {
     return JSON.parse(
@@ -28,46 +33,42 @@ function nativeObservation(figma) {
     );
   }
   const readers = {
-    node: (id) => figma.getNodeByIdAsync(id),
     variable: (id) => figma.variables.getVariableByIdAsync(id),
     collection: (id) => figma.variables.getVariableCollectionByIdAsync(id),
     style: (id) => figma.getStyleByIdAsync(id),
   };
-  const read = (kind, id) => readers[kind](id);
-  async function resolve(resources) {
-    const objects = await Promise.all(
-      resources.map((item) => read(item.kind, item.id)),
-    );
-    // Figma may retain deleted variable/collection proxies in ID lookups.
-    // Enumerate only the local resource kinds actually used by this condition.
+  async function batch(resources, rootIds = []) {
+    const kinds = new Set(resources.map(({ kind }) => kind));
+    if (rootIds.length) kinds.add('node');
+    const indexes = new Map();
     await Promise.all(
-      [
-        ['variable', () => figma.variables.getLocalVariablesAsync()],
-        [
-          'collection',
-          () => figma.variables.getLocalVariableCollectionsAsync(),
-        ],
-      ].map(async ([kind, list]) => {
-        if (
-          !resources.some(
-            (item, i) => item.kind === kind && objects[i] && !objects[i].remote,
-          )
-        )
+      [...kinds].map(async (kind) => {
+        if (kind === 'node') {
+          const ids = resources
+            .filter((r) => r.kind === 'node')
+            .map((r) => r.id);
+          indexes.set(kind, await nodeIndex(figma, [...rootIds, ...ids]));
           return;
-        const current = new Map((await list()).map((item) => [item.id, item]));
-        resources.forEach((item, i) => {
-          if (item.kind === kind && objects[i] && !objects[i].remote)
-            objects[i] = current.get(item.id) || null;
-        });
+        }
+        if (!Object.hasOwn(readers, kind))
+          throw new Error('Unknown resource kind: ' + kind);
+        indexes.set(kind, await localIndex(figma, kind));
       }),
     );
-    return objects;
+    const objects = await Promise.all(
+      resources.map(async ({ kind, id }) => {
+        const local = indexes.get(kind).get(id);
+        if (kind === 'node' || local) return local || null;
+        const item = await readers[kind](id);
+        // ID lookups can retain removed local variables and collections.
+        if ((kind === 'variable' || kind === 'collection') && !item?.remote)
+          return null;
+        return item || null;
+      }),
+    );
+    return { roots: rootIds.map((id) => indexes.get('node').get(id)), objects };
   }
-  function ancestry(node) {
-    const ids = [];
-    for (let parent = node; parent; parent = parent.parent) ids.push(parent.id);
-    return ids;
-  }
+  const resolve = async (resources) => (await batch(resources)).objects;
   function property(object, field) {
     let value = object;
     for (const key of field.split('.')) {
@@ -80,10 +81,12 @@ function nativeObservation(figma) {
   }
   async function snapshot({ rootId, resources }) {
     rootId ||= resources[0].kind === 'node' ? resources[0].id : null;
-    const root = rootId ? await read('node', rootId) : null;
+    const {
+      roots: [root],
+      objects,
+    } = await batch(resources, rootId ? [rootId] : []);
     if (rootId && !root)
       throw new Error('Workspace root is missing: ' + rootId);
-    const objects = await resolve(resources);
     return {
       format: 'figma.snapshot.v1',
       rootId,
@@ -110,8 +113,7 @@ function nativeObservation(figma) {
           [...snapshots.map((item) => item.rootId), rootId].filter(Boolean),
         ),
       ];
-      const roots = await Promise.all(rootIds.map((id) => read('node', id)));
-      const objects = await resolve(resources);
+      const { roots, objects } = await batch(resources, rootIds);
       const conflicts = [];
       const same = (left, right) =>
         JSON.stringify(left) === JSON.stringify(right);
@@ -160,5 +162,8 @@ function nativeObservation(figma) {
       return { error: String(error.message || error) };
     }
   }
-  return { snapshot, check };
+  const equal = (a, b) =>
+    JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
+  return { snapshot, check, resolve, equal };
 }
+module.exports = { nativeObservation, ancestry, nodeIndex };

@@ -11,18 +11,27 @@ const { parseFigmaUrl } = require('./targets.cjs');
 const { BRIDGE_RUNTIME_VERSION } = require('../shared/core.js');
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitForReadiness(perform, deadline) {
+async function waitForReadiness(perform) {
+  const deadline = Date.now() + 45000;
   while (true) {
     try {
       return await perform();
     } catch (error) {
+      if (
+        /^desktop_(?:state|registry)_not_ready$/.test(error.message) &&
+        Date.now() >= deadline
+      )
+        throw new Error(
+          error.message.replace('_not_ready', '_schema_changed'),
+          { cause: error },
+        );
       if (
         error.message === 'desktop_plugin_not_ready' &&
         Date.now() >= deadline
       )
         throw new Error('desktop_plugin_not_imported', { cause: error });
       if (
-        !/^desktop_(?:file_not_open|editor_not_ready|launcher_not_ready|widget_not_ready|plugin_not_ready)$/.test(
+        !/^desktop_(?:file_not_open|editor_not_ready|state_not_ready|registry_not_ready|launcher_not_ready|widget_not_ready|plugin_not_ready)$/.test(
           error.message,
         ) ||
         Date.now() >= deadline
@@ -33,16 +42,14 @@ async function waitForReadiness(perform, deadline) {
   }
 }
 
-async function releaseEditor(connection, session) {
-  session.frames?.close();
-  await session.reader?.close().catch(() => {});
-  if (session.id)
+async function releaseEditor({ connection, reader, id, frames }) {
+  frames?.close();
+  await reader?.close().catch(() => {});
+  if (id)
     await connection
-      .call('Target.detachFromTarget', { sessionId: session.id })
+      .call('Target.detachFromTarget', { sessionId: id })
       .catch(() => {});
-  delete session.frames;
-  delete session.reader;
-  delete session.id;
+  connection.close();
 }
 
 async function findEditor(connection, fileKey, targetId) {
@@ -163,21 +170,40 @@ async function mountWidget(session, status, widgetNodeId, activate) {
   }
 }
 
-async function connectEditor(connection, input, session) {
+function checkLauncher(current, profile) {
+  if (current.desktopAdapter?.registry?.available === false)
+    throw new Error(
+      current.desktopAdapter.registry.issue ||
+        'desktop_registry_schema_changed',
+    );
+  if (current.nativePlugin?.matches > 1)
+    throw new Error('desktop_plugin_ambiguous');
+  if (current.nativePlugin?.matches === 0)
+    throw new Error('desktop_plugin_not_ready');
+  const adapter =
+    current.desktopAdapter?.[
+      profile === 'widget' ? 'widgetLauncher' : 'pluginLauncher'
+    ];
+  if (adapter?.available === false)
+    throw new Error(adapter.issue || 'desktop_launcher_schema_changed');
+}
+
+// Own the exclusive Desktop pipe only for a probe or an actual launch. Waiting
+// for a cold file must leave other documents free to connect. Launch, replace,
+// widget insertion and pairing are outside this retry boundary.
+async function probeEditor(connect, input) {
   const {
     fileKey,
     targetId,
-    pairingCode,
-    restart,
-    profile,
     pluginId,
+    profile,
+    restart,
+    widgetNodeId,
     expectedNativeBuild,
-    activate,
   } = input;
-  let { widgetNodeId } = input;
-  const deadline = Date.now() + 20000;
-  const { target, status } = await waitForReadiness(async () => {
-    await releaseEditor(connection, session);
+  const connection = await connect();
+  const session = { connection };
+  try {
     const target = await findEditor(connection, fileKey, targetId);
     const { sessionId } = await connection.call('Target.attachToTarget', {
       targetId: target.targetId,
@@ -190,39 +216,41 @@ async function connectEditor(connection, input, session) {
       sessionId,
       createEditorReader,
       'desktop_editor_unavailable',
-      { pluginId },
+      { pluginId, requireLoaded: true },
     );
     const status = await session.reader.invoke('status');
     if (parseFigmaUrl(status.url).fileKey !== fileKey)
       throw new Error('desktop_file_identity_changed');
     if (!status.editorLoaded) throw new Error('desktop_editor_not_ready');
-    return { target, status };
-  }, deadline);
-  const { frames, reader } = session;
-  let ui = await frames.read();
-  if (
-    input.expectedClient &&
-    (ui?.clientId !== input.expectedClient.id ||
-      ui.instanceId !== input.expectedClient.instanceId)
-  )
-    throw new Error('Requested native instance no longer matches this editor');
-  const replace = needsRestart(
-    ui,
-    restart || !!(widgetNodeId && ui?.widgetNodeId !== widgetNodeId),
-    expectedNativeBuild,
-  );
-  if (!ui || replace)
-    await waitForReadiness(async () => {
-      const current = await reader.invoke('status');
-      if (current.nativePlugin?.matches === 0)
-        throw new Error('desktop_plugin_not_ready');
-      const adapter =
-        current.desktopAdapter?.[
-          profile === 'widget' ? 'widgetLauncher' : 'pluginLauncher'
-        ];
-      if (adapter?.available === false)
-        throw new Error(adapter.issue || 'desktop_launcher_schema_changed');
-    }, deadline);
+    const { frames } = session;
+    const ui = await frames.read();
+    if (
+      input.expectedClient &&
+      (ui?.clientId !== input.expectedClient.id ||
+        ui.instanceId !== input.expectedClient.instanceId)
+    )
+      throw new Error(
+        'Requested native instance no longer matches this editor',
+      );
+    const replace = needsRestart(
+      ui,
+      restart || !!(widgetNodeId && ui?.widgetNodeId !== widgetNodeId),
+      expectedNativeBuild,
+    );
+    if (!ui || replace) checkLauncher(status, profile);
+    return { ...session, target, status, ui, replace };
+  } catch (error) {
+    await releaseEditor(session);
+    throw error;
+  }
+}
+
+async function connectEditor(session, input) {
+  const { fileKey, profile, activate, expectedNativeBuild, pairingCode } =
+    input;
+  let { widgetNodeId } = input;
+  const { target, status, replace, frames, reader } = session;
+  let { ui } = session;
   if (replace) {
     await frames.closeIdle(ui);
     ui = null;
@@ -274,11 +302,7 @@ async function connectNativeFile({
   expectedNativeBuild,
   expectedClient,
   beforeRestart,
-  connect = () =>
-    queuedDesktop({
-      start: () =>
-        ensureDesktop({ restart: true, install: true, beforeRestart }),
-    }),
+  connect,
   activate = launchDesktop,
 }) {
   if (!/^[A-Za-z0-9]{6,100}$/.test(fileKey || ''))
@@ -286,37 +310,38 @@ async function connectNativeFile({
   if (expectedNativeBuild && !/^[a-f0-9]{64}$/.test(expectedNativeBuild))
     throw new Error('Invalid expected native build identity');
   const { pluginId } = profileInfo(profile);
-  let connection;
-  const session = {};
+  const input = {
+    fileKey,
+    targetId,
+    pairingCode,
+    restart,
+    profile,
+    widgetNodeId,
+    expectedNativeBuild,
+    expectedClient,
+    pluginId,
+    activate,
+  };
+  let session;
   try {
-    connection = await connect();
-    return await connectEditor(
-      connection,
-      {
-        fileKey,
-        targetId,
-        pairingCode,
-        restart,
-        profile,
-        widgetNodeId,
-        expectedNativeBuild,
-        expectedClient,
-        pluginId,
-        activate,
-      },
-      session,
-    );
+    if (!connect) {
+      const receipt = await ensureDesktop({
+        restart: true,
+        install: true,
+        beforeRestart,
+      });
+      connect = () => queuedDesktop({ start: () => receipt });
+    }
+    session = await waitForReadiness(() => probeEditor(connect, input));
+    return await connectEditor(session, input);
   } catch (error) {
-    const ended = session.frames?.endedClients;
+    const ended = session?.frames.endedClients;
     if (ended?.length) error.endedClients = ended;
-    if (session.widgetStarted) error.outcomeUnknown = true;
+    if (session?.widgetStarted) error.outcomeUnknown = true;
     else if (profile === 'widget') error.phase = 'preflight';
     throw error;
   } finally {
-    if (connection) {
-      await releaseEditor(connection, session);
-      connection.close();
-    }
+    if (session) await releaseEditor(session);
   }
 }
 module.exports = { connectNativeFile };

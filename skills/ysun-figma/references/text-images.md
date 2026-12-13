@@ -4,14 +4,19 @@ Look up `TextNode`, `TextSublayerNode`, `StyledTextSegment`, `TextStyle`, `Image
 
 ## Existing text
 
-Load the actual fonts before changing text, range properties or text styles. Keep mixed ranges and user-selected fonts unless the request changes them:
+For a single uniformly styled layer call `figma_edit` with the text link in `figmaUrl`, the new string in `set.characters` and any original copy you relied on in `expect.characters`. It loads actual fonts and checks for changes after the wait. For mixed formatting use range methods to preserve styles. For a custom script on uniform text, pass the reviewed link target and `args.characters`. Include a snapshot in `ifUnchanged` when relying on earlier formatting.
 
 ```js
-const text = await figma.getNodeByIdAsync(args.nodeId);
+const text = bridge.root;
 if (!text || text.type !== 'TEXT') throw new Error('Expected text');
+if (typeof args.characters !== 'string') throw new Error('Expected new text');
+const before = text.characters;
+const parent = text.parent.id;
 await bridge.loadFonts(text);
+if (text.removed || text.parent?.id !== parent || text.characters !== before)
+  throw new Error('Text or parent changed during font loading');
 text.characters = args.characters;
-return { nodeId: text.id, characters: text.characters, bounds: [text.width, text.height] };
+return { nodeId: text.id, parent, characters: text.characters, bounds: [text.width, text.height] };
 ```
 
 For new text, select the requested or source-defined face from `listAvailableFontsAsync`, await `loadFontAsync` with its exact family/style, then assign `fontName` and characters. Do not assume a style spelling or substitute a default typeface silently. A loaded font does not prove every requested glyph exists; inspect the native result when glyph coverage is uncertain.
@@ -28,7 +33,7 @@ Create or reuse actual `TextStyle` IDs when the source has shared text roles. Ap
 
 ## Images
 
-`figma_upload_assets` imports local raster/SVG files and can replace one image fill on a known node. Use its actual returned sizes; setting both width and height deliberately stretches, while one dimension preserves aspect ratio. Keep image-fill replacement separate from geometry changes.
+For `figma_upload_assets` use `parentId` to insert raster/SVG files or `nodeId` to replace an image fill. Match the linked node and assign a fresh operation ID. Use its actual returned sizes; setting both width and height deliberately stretches, while one dimension preserves aspect ratio. Keep image-fill replacement separate from geometry changes.
 
 Within `figma_run`, transferred `bridge.assets[name]` can be passed to the native `figma.createImage`. Reusing an existing hash needs no upload. This differs from the official remote sandbox's upload-only rule; do not copy that restriction into native scripts.
 

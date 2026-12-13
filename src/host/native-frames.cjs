@@ -97,13 +97,8 @@ function createNativeFrames(connection, sessionId, pluginId) {
       );
       ui = (await read()) || ui;
     }
-    if (ui.connected) return ui;
-    // Saved grants restore before a genuinely new pairing is attempted.
-    const deadline = Date.now() + 2000;
-    while (!ui.connected && Date.now() < deadline) {
-      await pause(100);
-      ui = (await read()) || ui;
-    }
+    // Only the iframe knows if a saved grant is being restored. Let it join
+    // that request instead of holding the shared Desktop pipe on a timer.
     if (ui.connected || !pairingCode) return ui;
     const paired = await evaluate(
       ui,

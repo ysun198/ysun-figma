@@ -386,6 +386,17 @@ test('operation IDs remain deduplicated after capacity eviction, retention and r
       202,
     );
   let old = (await f.call('/v1/jobs/persistent-operation')).body.job;
+  assert.equal(
+    old.result.value,
+    1,
+    'queued work cannot retire a settled receipt',
+  );
+  assert.equal((await f.call('/v1/jobs', request)).body.job.result.value, 1);
+  now += 121000;
+  const expired = (await f.call('/v1/jobs/capacity-operation-199')).body.job;
+  assert.equal(expired.status, 'failed');
+  assert.match(expired.error, /expired/);
+  old = (await f.call('/v1/jobs/persistent-operation')).body.job;
   assert.equal(old.archived, true);
   assert.equal(old.status, 'succeeded');
   assert.equal((await f.call('/v1/jobs', request)).status, 200);
@@ -538,10 +549,7 @@ function ui() {
     clearTimeout() {},
     fetch: async () => ({ ok: true, status: 204 }),
   });
-  vm.runInContext(
-    fs.readFileSync(path.join(__dirname, '../src/figma/ui.js'), 'utf8'),
-    context,
-  );
+  vm.runInContext(require('./helpers/ui.cjs').script, context);
   return { context, messages, elements, parent };
 }
 test('Close stays guarded during asset transfer and failed downloads never launch native code', async () => {
@@ -825,6 +833,50 @@ test('manual page edits invalidate previews in dynamic mode without loading unre
     'observer setup cannot hold an execution receipt behind page loading',
   );
 });
+test('each job owns its instance traversal policy, including after script failure', async () => {
+  for (const editorType of ['figma', 'dev']) {
+    const seen = [];
+    const figma = {
+      editorType,
+      root: { name: 'Test', children: [], getPluginData: () => '' },
+      currentPage: { id: '0:1', name: 'Page', selection: [] },
+      showUI() {},
+      on() {},
+      ui: { postMessage() {} },
+    };
+    const run = (source) => {
+      seen.push(figma.skipInvisibleInstanceChildren);
+      figma.skipInvisibleInstanceChildren =
+        !figma.skipInvisibleInstanceChildren;
+      if (source === 'fail') throw new Error('interrupted');
+      return { value: { changed: [] } };
+    };
+    vm.runInNewContext(
+      fs.readFileSync(
+        path.join(__dirname, '../src/figma/native-runtime.js'),
+        'utf8',
+      ),
+      {
+        figma,
+        __html__: '',
+        BRIDGE_RUNTIME_VERSION,
+        BRIDGE_PROTOCOL_VERSION: 3,
+        executeScript: run,
+        executeEdit: run,
+        formatBridgeError: (e) => e.message,
+      },
+    );
+    for (const [kind, source] of [
+      ['exec', 'read'],
+      ['exec', 'fail'],
+      ['edit', 'edit'],
+    ]) {
+      await figma.ui.onmessage({ type: 'RUN_JOB', kind, source, options: {} });
+      await figma.ui.onmessage({ type: 'RECEIPT_DELIVERED' });
+    }
+    assert.deepEqual(seen, Array(3).fill(editorType === 'dev'));
+  }
+});
 test('job observation skips existing root arrays and registers newly loaded empty pages', async () => {
   const packets = [],
     subscriptions = new Map();
@@ -918,6 +970,7 @@ test('maintenance closes every work-admission entry while status and receipt ins
     '/v1/rest',
     '/v1/desktop',
     '/v1/desktop/connect',
+    '/v1/desktop/open',
     '/v1/native-profile',
     '/v1/catalog/sync',
     '/v1/assets/example-asset',

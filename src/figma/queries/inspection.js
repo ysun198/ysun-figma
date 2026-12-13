@@ -65,17 +65,10 @@ function createInspectionQueries({
     if (!page) throw new Error('The requested page is not in this file');
     const previousPageId = figma.currentPage.id;
     const nodeIds = args.nodeIds || (args.nodeId ? [args.nodeId] : null),
-      selected = [];
-    for (const id of nodeIds || []) {
-      const node = await nodeById(id);
+      selected = nodeIds?.length ? await roots(args) : [];
+    for (const node of selected)
       if (node.type === 'PAGE')
-        throw new Error('Expected a selectable node: ' + id);
-      let owner = node.parent;
-      while (owner && owner.type !== 'PAGE') owner = owner.parent;
-      if (owner?.id !== page.id)
-        throw new Error('Node is on another page: ' + id);
-      selected.push(node);
-    }
+        throw new Error('Expected a selectable node: ' + node.id);
     await figma.setCurrentPageAsync(page);
     if (nodeIds) page.selection = selected;
     if (args.zoomToFit && selected.length)
@@ -215,13 +208,13 @@ function createInspectionQueries({
   }
 
   async function projectComponent(node, result) {
-    if (['INSTANCE', 'COMPONENT', 'COMPONENT_SET'].includes(node.type)) {
+    if (['INSTANCE', 'COMPONENT', 'COMPONENT_SET'].includes(result.type)) {
       try {
-        const info = await componentInfo(node);
+        const info = await componentInfo(node, result.childCount);
         if (info) result.component = info;
       } catch (error) {
         issues.push({
-          nodeId: node.id,
+          nodeId: result.id,
           field: 'component',
           error: String(error.message || error).slice(0, 200),
         });
@@ -294,32 +287,39 @@ function createInspectionQueries({
   }
 
   async function projectCss(node, result, state) {
-    if (state.includeCSS && typeof node.getCSSAsync === 'function') {
+    if (state.includeCSS) {
       const startedAt = Date.now();
+      let traversal;
       try {
+        if (typeof node.getCSSAsync !== 'function') return;
         if (state.cssRemainingMs <= 0)
           throw new Error('Native CSS time budget exhausted');
+        traversal = figma.skipInvisibleInstanceChildren;
         result.css = safe(
           await nativeRead(
             'getCSSAsync',
-            node.id,
+            result.id,
             () => node.getCSSAsync(),
             Math.min(2000, state.cssRemainingMs),
           ),
         );
       } catch (error) {
         issues.push({
-          nodeId: node.id,
+          nodeId: result.id,
           field: 'css',
           error: String(error.message || error).slice(0, 200),
         });
       } finally {
+        // A cold Desktop CSS read can filter hidden sublayers while the API
+        // flag still reads false. Restore the caller's mode before the next node.
+        if (traversal !== undefined)
+          figma.skipInvisibleInstanceChildren = traversal;
         state.cssRemainingMs -= Date.now() - startedAt;
       }
     }
   }
 
-  async function projectChildren(node, result, level, state) {
+  function projectChildren(node, result, level, state) {
     if (!('children' in node)) return;
 
     const children = node.children;
@@ -328,7 +328,7 @@ function createInspectionQueries({
       result.children = [];
       for (const child of children) {
         try {
-          const value = await project(child, level + 1, state);
+          const value = project(child, level + 1, state);
           if (!value) break;
           result.children.push(value);
         } catch (error) {
@@ -346,7 +346,7 @@ function createInspectionQueries({
     if (result.children && result.children.length < children.length)
       result.childrenTruncated = true;
   }
-  async function project(node, level, state) {
+  function project(node, level, state) {
     if (state.visited >= state.maxNodes) {
       state.truncated = true;
       return null;
@@ -358,11 +358,10 @@ function createInspectionQueries({
     projectGrid(node, result);
     collectReferences(result, node.id, state);
     projectText(node, result, state);
-    await projectComponent(node, result);
     projectSlide(node, result);
     projectTable(node, result, state);
-    await projectCss(node, result, state);
-    await projectChildren(node, result, level, state);
+    state.details.push([node, result]);
+    projectChildren(node, result, level, state);
     return result;
   }
   async function context(args = {}) {
@@ -376,13 +375,21 @@ function createInspectionQueries({
       variableIds: new Set(),
       styleIds: new Set(),
       assets: new Map(),
+      details: [],
     };
     const selected = await roots(args),
+      file = identity(),
       nodes = [];
+    // Read the bounded tree in one synchronous pass. Optional native calls can
+    // yield to edits, so they must not decide which children we visit.
     for (const node of selected) {
-      const value = await project(node, 0, state);
+      const value = project(node, 0, state);
       if (!value) break;
       nodes.push(value);
+    }
+    for (const [node, result] of state.details) {
+      await projectComponent(node, result);
+      await projectCss(node, result, state);
     }
     const resources =
       args.resolveReferences === false
@@ -408,7 +415,7 @@ function createInspectionQueries({
       }
     }
     return {
-      file: identity(),
+      file,
       nodes,
       visited: state.visited,
       truncated: state.truncated,
@@ -421,8 +428,6 @@ function createInspectionQueries({
       resources,
       assets: [...state.assets.values()],
       preview,
-      sparse: state.truncated || issues.length > 0,
-      issues: issues.slice(0, 100),
       next: state.truncated
         ? 'Request visible child node IDs before implementing; the screenshot is a visual reference, not a code asset.'
         : undefined,
